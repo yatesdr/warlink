@@ -37,6 +37,3 @@ require (
 	golang.org/x/term v0.46.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 )
-
-// DEV ONLY: remove when plcio v0.3.4 is tagged
-replace github.com/yatesdr/plcio => ../plcio
