@@ -75,13 +75,21 @@ type configState struct {
 	listenerCounter uint64
 }
 
+var configStateInitMu sync.Mutex
+
 // st returns the config's state, creating it on first use.
 func (c *Config) st() *configState {
 	if s := c.state.Load(); s != nil {
 		return s
 	}
-	c.state.CompareAndSwap(nil, &configState{changeListeners: make(map[ConfigListenerID]func())})
-	return c.state.Load()
+	configStateInitMu.Lock()
+	defer configStateInitMu.Unlock()
+	s := c.state.Load()
+	if s == nil {
+		s = &configState{changeListeners: make(map[ConfigListenerID]func())}
+		c.state.Store(s)
+	}
+	return s
 }
 
 // TagPackConfig holds configuration for a Tag Pack.
