@@ -63,10 +63,11 @@ type Manager struct {
 	lastMu     sync.RWMutex
 
 	// Batched publishing
-	batchChan chan publishJob // Incoming jobs for batching
-	wg        sync.WaitGroup
-	stopChan  chan struct{}
-	started   bool
+	batchChan   chan publishJob // Incoming jobs for batching
+	doneChan    chan struct{}
+	lifecycleMu sync.Mutex
+	stopChan    chan struct{}
+	started     bool
 
 	// Write handling callbacks (shared across all consumers)
 	writeHandler   WriteHandler
@@ -99,22 +100,22 @@ func NewManager() *Manager {
 }
 
 // startBatcher starts the batch aggregation goroutine.
-func (m *Manager) startBatcher() {
+func (m *Manager) startBatcher() (chan publishJob, chan struct{}) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
-	if m.started {
-		m.mu.Unlock()
-		return
+	defer m.mu.Unlock()
+	if !m.started {
+		m.started = true
+		m.doneChan = make(chan struct{})
+		go m.batchProcessor(m.batchChan, m.stopChan, m.doneChan)
 	}
-	m.started = true
-	m.wg.Add(1) // Must be inside lock to prevent race with StopAll()
-	m.mu.Unlock()
-
-	go m.batchProcessor()
+	return m.batchChan, m.stopChan
 }
 
 // batchProcessor collects messages and publishes them in batches per topic.
-func (m *Manager) batchProcessor() {
-	defer m.wg.Done()
+func (m *Manager) batchProcessor(queue <-chan publishJob, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 
 	// Batches per producer+topic key
 	batches := make(map[string]*topicBatch)
@@ -156,12 +157,12 @@ func (m *Manager) batchProcessor() {
 
 	for {
 		select {
-		case <-m.stopChan:
+		case <-stop:
 			// Flush remaining batches before exit
 			flushAll()
 			return
 
-		case job, ok := <-m.batchChan:
+		case job, ok := <-queue:
 			if !ok {
 				flushAll()
 				return
@@ -346,6 +347,8 @@ func (m *Manager) ConnectEnabled() {
 
 // StopAll disconnects from all Kafka clusters and stops the batcher.
 func (m *Manager) StopAll() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	// Stop consumers first (they depend on producers for responses)
 	m.mu.RLock()
 	consumers := make([]*Consumer, 0, len(m.consumers))
@@ -381,6 +384,7 @@ func (m *Manager) StopAll() {
 
 	// Save old channels and create new ones while holding lock
 	oldStopChan := m.stopChan
+	done := m.doneChan
 	m.stopChan = make(chan struct{})
 	m.batchChan = make(chan publishJob, MaxBatchQueueSize)
 	m.started = false
@@ -390,11 +394,6 @@ func (m *Manager) StopAll() {
 	close(oldStopChan)
 
 	// Wait for batcher to finish (with timeout)
-	done := make(chan struct{})
-	go func() {
-		m.wg.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
@@ -470,7 +469,7 @@ func logKafka(format string, args ...interface{}) {
 // For S7 PLCs, alias is the user-defined name and address is the S7 address in uppercase.
 func (m *Manager) Publish(plcName, tagName, alias, address, typeName string, value interface{}, writable, force bool) {
 	// Ensure workers are running
-	m.startBatcher()
+	queue, stop := m.startBatcher()
 
 	m.mu.RLock()
 	producers := make([]*Producer, 0, len(m.producers))
@@ -545,20 +544,26 @@ func (m *Manager) Publish(plcName, tagName, alias, address, typeName string, val
 		// Block until queued (with timeout to prevent indefinite blocking)
 		// This ensures no messages are dropped - back-pressure to caller
 		select {
-		case m.batchChan <- job:
+		case queue <- job:
 			// Job queued for batching
+		case <-stop:
+			return
 		case <-time.After(5 * time.Second):
 			// Queue blocked for too long - this indicates a serious problem
 			logKafka("WARN: Batch queue blocked >5s, message may be delayed for %s", cacheKey)
 			// Still try to queue (blocking) - don't drop messages
-			m.batchChan <- job
+			select {
+			case queue <- job:
+			case <-stop:
+				return
+			}
 		}
 	}
 }
 
 // PublishHealth publishes PLC health status to all connected Kafka clusters.
 func (m *Manager) PublishHealth(plcName, driver string, online bool, status, errMsg string) {
-	m.startBatcher()
+	queue, stop := m.startBatcher()
 
 	m.mu.RLock()
 	producers := make([]*Producer, 0, len(m.producers))
@@ -612,11 +617,17 @@ func (m *Manager) PublishHealth(plcName, driver string, online bool, status, err
 		}
 		// Block until queued (with timeout) - no message dropping
 		select {
-		case m.batchChan <- job:
+		case queue <- job:
 			// Job queued for batching
+		case <-stop:
+			return
 		case <-time.After(5 * time.Second):
 			logKafka("WARN: Batch queue blocked >5s for health message %s", plcName)
-			m.batchChan <- job
+			select {
+			case queue <- job:
+			case <-stop:
+				return
+			}
 		}
 	}
 }
@@ -698,7 +709,7 @@ func (m *Manager) PublishRaw(topic string, data []byte) {
 
 // PublishRawWithKey publishes raw bytes to a topic with a specific key.
 func (m *Manager) PublishRawWithKey(topic, key string, data []byte) {
-	m.startBatcher()
+	queue, stop := m.startBatcher()
 
 	m.mu.RLock()
 	producers := make([]*Producer, 0, len(m.producers))
@@ -723,11 +734,17 @@ func (m *Manager) PublishRawWithKey(topic, key string, data []byte) {
 		}
 
 		select {
-		case m.batchChan <- job:
+		case queue <- job:
 			// Queued
+		case <-stop:
+			return
 		case <-time.After(5 * time.Second):
 			logKafka("WARN: Batch queue blocked >5s for raw publish to %s", topic)
-			m.batchChan <- job
+			select {
+			case queue <- job:
+			case <-stop:
+				return
+			}
 		}
 	}
 }
@@ -735,7 +752,7 @@ func (m *Manager) PublishRawWithKey(topic, key string, data []byte) {
 // PublishTagPack publishes a TagPack to all connected clusters.
 // Each cluster uses its own namespace builder to compute the correct topic.
 func (m *Manager) PublishTagPack(packName string, data []byte) {
-	m.startBatcher()
+	queue, stop := m.startBatcher()
 
 	m.mu.RLock()
 	producers := make([]*Producer, 0, len(m.producers))
@@ -771,11 +788,17 @@ func (m *Manager) PublishTagPack(packName string, data []byte) {
 		}
 
 		select {
-		case m.batchChan <- job:
+		case queue <- job:
 			// Queued
+		case <-stop:
+			return
 		case <-time.After(5 * time.Second):
 			logKafka("WARN: Batch queue blocked >5s for TagPack %s to %s", packName, topic)
-			m.batchChan <- job
+			select {
+			case queue <- job:
+			case <-stop:
+				return
+			}
 		}
 	}
 }

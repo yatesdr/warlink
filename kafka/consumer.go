@@ -59,12 +59,18 @@ type pendingWrite struct {
 	offset      int64
 }
 
+type consumerReader interface {
+	FetchMessage(context.Context) (kafka.Message, error)
+	CommitMessages(context.Context, ...kafka.Message) error
+	Close() error
+}
+
 // Consumer handles consuming write requests from Kafka.
 type Consumer struct {
 	config   *Config
 	producer *Producer // For producing responses
 	builder  *namespace.Builder
-	reader   *kafka.Reader
+	reader   consumerReader
 	running  bool
 	mu       sync.RWMutex
 
@@ -74,8 +80,9 @@ type Consumer struct {
 	tagTypeLookup  TagTypeLookup
 
 	// Lifecycle
-	stopChan chan struct{}
-	wg       sync.WaitGroup
+	stopChan    chan struct{}
+	doneChan    chan struct{}
+	lifecycleMu sync.Mutex
 }
 
 // NewConsumer creates a new Kafka consumer for write requests.
@@ -111,6 +118,8 @@ func (c *Consumer) SetTagTypeLookup(lookup TagTypeLookup) {
 
 // Start begins consuming write requests from Kafka.
 func (c *Consumer) Start() error {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	c.mu.Lock()
 	if c.running {
 		c.mu.Unlock()
@@ -136,21 +145,26 @@ func (c *Consumer) Start() error {
 		Dialer:         c.createDialer(),
 	})
 
-	c.reader = reader
-	c.running = true
-	c.stopChan = make(chan struct{})
+	c.startRunLocked(reader)
 	c.mu.Unlock()
-
-	// Start the consumer goroutine
-	c.wg.Add(1)
-	go c.consumeLoop()
 
 	logConsumer("Consumer started successfully")
 	return nil
 }
 
+// startRunLocked starts a reader while c.mu is held.
+func (c *Consumer) startRunLocked(reader consumerReader) {
+	c.reader = reader
+	c.stopChan = make(chan struct{})
+	c.doneChan = make(chan struct{})
+	c.running = true
+	go c.consumeLoop(reader, c.stopChan, c.doneChan)
+}
+
 // Stop stops the consumer.
 func (c *Consumer) Stop() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	c.mu.Lock()
 	if !c.running {
 		c.mu.Unlock()
@@ -161,16 +175,11 @@ func (c *Consumer) Stop() {
 	c.running = false
 	close(c.stopChan)
 	reader := c.reader
+	done := c.doneChan
 	c.reader = nil
 	c.mu.Unlock()
 
 	// Wait for consumer to finish with timeout
-	done := make(chan struct{})
-	go func() {
-		c.wg.Wait()
-		close(done)
-	}()
-
 	select {
 	case <-done:
 		logConsumer("Consumer stopped gracefully")
@@ -192,8 +201,8 @@ func (c *Consumer) IsRunning() bool {
 }
 
 // consumeLoop is the main consumer loop that batches and processes write requests.
-func (c *Consumer) consumeLoop() {
-	defer c.wg.Done()
+func (c *Consumer) consumeLoop(reader consumerReader, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 
 	ticker := time.NewTicker(WriteBackBatchInterval)
 	defer ticker.Stop()
@@ -205,7 +214,7 @@ func (c *Consumer) consumeLoop() {
 
 	for {
 		select {
-		case <-c.stopChan:
+		case <-stop:
 			// Process any remaining pending writes before exiting
 			if len(pending) > 0 || len(discarded) > 0 {
 				logConsumer("Stop signal received, processing %d pending writes before exit (discarded %d duplicates)", len(pending), len(discarded))
@@ -226,16 +235,6 @@ func (c *Consumer) consumeLoop() {
 
 		default:
 			// Try to read a message with short timeout
-			c.mu.RLock()
-			reader := c.reader
-			running := c.running
-			c.mu.RUnlock()
-
-			if !running || reader == nil {
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
-
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			msg, err := reader.FetchMessage(ctx)
 			cancel()
@@ -425,7 +424,7 @@ func (c *Consumer) sendResponse(producer *Producer, topic string, resp WriteResp
 }
 
 // commitMessage commits a message offset.
-func (c *Consumer) commitMessage(reader *kafka.Reader, msg kafka.Message) {
+func (c *Consumer) commitMessage(reader consumerReader, msg kafka.Message) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := reader.CommitMessages(ctx, msg); err != nil {

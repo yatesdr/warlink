@@ -60,9 +60,10 @@ type Publisher struct {
 	onReconnect func()
 
 	// Worker pool for bounded write goroutines
-	writeQueue chan writeJob
-	wg         sync.WaitGroup
-	stopChan   chan struct{}
+	writeQueue  chan writeJob
+	doneChan    chan struct{}
+	lifecycleMu sync.Mutex
+	stopChan    chan struct{}
 }
 
 // TagMessage is the JSON structure published to MQTT.
@@ -145,6 +146,8 @@ func (p *Publisher) IsRunning() bool {
 
 // Start connects to the MQTT broker.
 func (p *Publisher) Start() error {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
 	// Quick check if already running
 	p.mu.RLock()
 	if p.running {
@@ -233,6 +236,7 @@ func (p *Publisher) Start() error {
 	}
 
 	p.client = client
+	p.startWriteWorkers()
 	p.running = true
 	p.mu.Unlock()
 
@@ -241,32 +245,36 @@ func (p *Publisher) Start() error {
 	p.lastValues = make(map[string]interface{})
 	p.lastMu.Unlock()
 
-	// Start write workers
-	p.startWriteWorkers()
-
 	// Subscribe to write topics (must be outside p.mu lock to avoid deadlock)
 	p.subscribeWriteTopics()
 
 	return nil
 }
 
-// startWriteWorkers starts the write worker goroutines.
+// startWriteWorkers registers workers for this run while p.mu is held.
 func (p *Publisher) startWriteWorkers() {
+	p.doneChan = make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(MaxWriteWorkers)
 	for i := 0; i < MaxWriteWorkers; i++ {
-		p.wg.Add(1)
-		go p.writeWorker()
+		go func(queue <-chan writeJob, stop <-chan struct{}) {
+			defer wg.Done()
+			p.writeWorker(queue, stop)
+		}(p.writeQueue, p.stopChan)
 	}
+	go func(done chan<- struct{}) {
+		wg.Wait()
+		close(done)
+	}(p.doneChan)
 }
 
 // writeWorker processes write jobs from the queue.
-func (p *Publisher) writeWorker() {
-	defer p.wg.Done()
-
+func (p *Publisher) writeWorker(queue <-chan writeJob, stop <-chan struct{}) {
 	for {
 		select {
-		case <-p.stopChan:
+		case <-stop:
 			return
-		case job, ok := <-p.writeQueue:
+		case job, ok := <-queue:
 			if !ok {
 				return
 			}
@@ -293,6 +301,8 @@ func (p *Publisher) writeWorker() {
 
 // Stop disconnects from the MQTT broker.
 func (p *Publisher) Stop() {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
 	p.mu.Lock()
 	if !p.running || p.client == nil {
 		p.mu.Unlock()
@@ -309,6 +319,7 @@ func (p *Publisher) Stop() {
 
 	// Save old channels and create new ones while holding lock
 	oldStopChan := p.stopChan
+	done := p.doneChan
 	p.stopChan = make(chan struct{})
 	p.writeQueue = make(chan writeJob, MaxWriteQueueSize)
 	p.mu.Unlock()
@@ -317,11 +328,6 @@ func (p *Publisher) Stop() {
 	close(oldStopChan)
 
 	// Wait for workers to finish (with timeout)
-	done := make(chan struct{})
-	go func() {
-		p.wg.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 		logMQTT("DISCONNECT %s: write workers stopped", name)
@@ -874,7 +880,12 @@ func (p *Publisher) handleWriteMessage(client pahomqtt.Client, msg pahomqtt.Mess
 	validator := p.writeValidator
 	typeLookup := p.tagTypeLookup
 	builder := p.builder
+	queue, stop := p.writeQueue, p.stopChan
+	current := p.running && p.client == client
 	p.mu.RUnlock()
+	if !current {
+		return
+	}
 
 	baseTopic := builder.MQTTBase()
 
@@ -882,20 +893,20 @@ func (p *Publisher) handleWriteMessage(client pahomqtt.Client, msg pahomqtt.Mess
 	var req WriteRequest
 	if err := json.Unmarshal(msg.Payload(), &req); err != nil {
 		logMQTT("JSON parse error: %v", err)
-		p.queueErrorResponse(client, builder, "", "", nil, fmt.Errorf("invalid JSON: %v", err))
+		p.queueErrorResponseTo(queue, stop, client, builder, "", "", nil, fmt.Errorf("invalid JSON: %v", err))
 		return
 	}
 
 	// Validate topic matches
 	if req.Topic != baseTopic {
-		p.queueErrorResponse(client, builder, req.PLC, req.Tag, req.Value,
+		p.queueErrorResponseTo(queue, stop, client, builder, req.PLC, req.Tag, req.Value,
 			fmt.Errorf("topic mismatch: expected %s, got %s", baseTopic, req.Topic))
 		return
 	}
 
 	// Check if tag is writable
 	if validator != nil && !validator(req.PLC, req.Tag) {
-		p.queueErrorResponse(client, builder, req.PLC, req.Tag, req.Value,
+		p.queueErrorResponseTo(queue, stop, client, builder, req.PLC, req.Tag, req.Value,
 			fmt.Errorf("tag not writable: %s/%s", req.PLC, req.Tag))
 		return
 	}
@@ -910,7 +921,7 @@ func (p *Publisher) handleWriteMessage(client pahomqtt.Client, msg pahomqtt.Mess
 			convertedValue, err = convertValueForType(req.Value, dataType)
 			if err != nil {
 				logMQTT("Value conversion error: %v", err)
-				p.queueErrorResponse(client, builder, req.PLC, req.Tag, req.Value, err)
+				p.queueErrorResponseTo(queue, stop, client, builder, req.PLC, req.Tag, req.Value, err)
 				return
 			}
 			logMQTT("Converted value: %v (type: %T)", convertedValue, convertedValue)
@@ -930,8 +941,10 @@ func (p *Publisher) handleWriteMessage(client pahomqtt.Client, msg pahomqtt.Mess
 		handler:        handler,
 	}
 	select {
-	case p.writeQueue <- job:
+	case queue <- job:
 		// Job queued successfully
+	case <-stop:
+		return
 	default:
 		// Queue full, respond with error
 		logMQTT("Write queue full, rejecting write for %s/%s", req.PLC, req.Tag)
@@ -942,6 +955,16 @@ func (p *Publisher) handleWriteMessage(client pahomqtt.Client, msg pahomqtt.Mess
 
 // queueErrorResponse queues an error response through the worker pool.
 func (p *Publisher) queueErrorResponse(client pahomqtt.Client, builder *namespace.Builder, plcName, tagName string, value interface{}, err error) {
+	p.mu.RLock()
+	queue, stop := p.writeQueue, p.stopChan
+	current := p.running && p.client == client
+	p.mu.RUnlock()
+	if current {
+		p.queueErrorResponseTo(queue, stop, client, builder, plcName, tagName, value, err)
+	}
+}
+
+func (p *Publisher) queueErrorResponseTo(queue chan<- writeJob, stop <-chan struct{}, client pahomqtt.Client, builder *namespace.Builder, plcName, tagName string, value interface{}, err error) {
 	// For error responses, we use a nil handler which will trigger the error path
 	job := writeJob{
 		client:  client,
@@ -955,8 +978,10 @@ func (p *Publisher) queueErrorResponse(client pahomqtt.Client, builder *namespac
 	job.convertedValue = err
 
 	select {
-	case p.writeQueue <- job:
+	case queue <- job:
 		// Job queued
+	case <-stop:
+		return
 	default:
 		// Queue full, log and drop
 		logMQTT("Write queue full, dropping error response for %s/%s", plcName, tagName)

@@ -58,11 +58,19 @@ type HealthMessage struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+type valkeyClient interface {
+	Set(context.Context, string, interface{}, time.Duration) *redis.StatusCmd
+	Publish(context.Context, string, interface{}) *redis.IntCmd
+	Pipeline() redis.Pipeliner
+	BLPop(context.Context, time.Duration, ...string) *redis.StringSliceCmd
+	Close() error
+}
+
 // Publisher handles publishing tag values to a Valkey server.
 type Publisher struct {
 	config  *config.ValkeyConfig
 	builder *namespace.Builder
-	client  *redis.Client
+	client  valkeyClient
 	running bool
 	mu      sync.RWMutex
 
@@ -73,8 +81,9 @@ type Publisher struct {
 	onConnectCallback func()
 
 	// Write-back processing
-	stopChan chan struct{}
-	wg       sync.WaitGroup
+	stopChan    chan struct{}
+	doneChan    chan struct{}
+	lifecycleMu sync.Mutex
 }
 
 // NewPublisher creates a new Valkey publisher.
@@ -88,6 +97,8 @@ func NewPublisher(cfg *config.ValkeyConfig, ns string) *Publisher {
 
 // Start connects to the Valkey server.
 func (p *Publisher) Start() error {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
 	// Check if already running (quick check with lock)
 	p.mu.RLock()
 	if p.running {
@@ -139,30 +150,42 @@ func (p *Publisher) Start() error {
 		return nil
 	}
 
-	p.client = client
-	p.running = true
-	p.stopChan = make(chan struct{})
-
-	// Start write-back listener if enabled
-	if p.config.EnableWriteback {
-		p.wg.Add(1)
-		go p.writebackListener()
-	}
-
-	// Call on-connect callback to publish initial values
-	if p.onConnectCallback != nil {
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			p.onConnectCallback()
-		}()
-	}
+	p.startRunLocked(client)
 
 	return nil
 }
 
+// startRunLocked registers this run's goroutines while p.mu is held.
+func (p *Publisher) startRunLocked(client valkeyClient) {
+	p.client = client
+	p.stopChan = make(chan struct{})
+	p.doneChan = make(chan struct{})
+	var wg sync.WaitGroup
+	if p.config.EnableWriteback {
+		wg.Add(1)
+		go func(stop <-chan struct{}) {
+			defer wg.Done()
+			p.writebackListener(client, stop)
+		}(p.stopChan)
+	}
+	if callback := p.onConnectCallback; callback != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			callback()
+		}()
+	}
+	go func(done chan<- struct{}) {
+		wg.Wait()
+		close(done)
+	}(p.doneChan)
+	p.running = true
+}
+
 // Stop disconnects from the Valkey server.
 func (p *Publisher) Stop() error {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
 	p.mu.Lock()
 	if !p.running {
 		p.mu.Unlock()
@@ -176,16 +199,12 @@ func (p *Publisher) Stop() error {
 
 	// Get client reference and clear it
 	client := p.client
+	done := p.doneChan
 	p.client = nil
 	p.mu.Unlock()
 
 	// Wait for goroutines to finish with timeout
 	// (writebackListener uses 1s BLPop timeout, so wait slightly longer)
-	done := make(chan struct{})
-	go func() {
-		p.wg.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 	case <-time.After(500 * time.Millisecond):
@@ -457,27 +476,16 @@ func (p *Publisher) SetOnConnectCallback(callback func()) {
 }
 
 // writebackListener listens for write requests on the write queue.
-func (p *Publisher) writebackListener() {
-	defer p.wg.Done()
-
+func (p *Publisher) writebackListener(client valkeyClient, stop <-chan struct{}) {
 	queueKey := p.builder.ValkeyWriteQueue()
 	responseChannel := p.builder.ValkeyWriteResponseChannel()
 
 	for {
 		select {
-		case <-p.stopChan:
+		case <-stop:
 			return
 		default:
 		}
-
-		p.mu.RLock()
-		if !p.running || p.client == nil {
-			p.mu.RUnlock()
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		client := p.client
-		p.mu.RUnlock()
 
 		// Block waiting for write requests (with timeout for checking stop)
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -509,7 +517,7 @@ func (p *Publisher) writebackListener() {
 }
 
 // processWriteRequest handles a single write request.
-func (p *Publisher) processWriteRequest(client *redis.Client, req WriteRequest, responseChannel string) {
+func (p *Publisher) processWriteRequest(client valkeyClient, req WriteRequest, responseChannel string) {
 	p.mu.RLock()
 	handler := p.writeHandler
 	validator := p.writeValidator

@@ -31,10 +31,11 @@ type Manager struct {
 	onConnectCallback func()
 
 	// Batching
-	batchChan chan valkeyJob
-	stopChan  chan struct{}
-	wg        sync.WaitGroup
-	started   bool
+	batchChan   chan valkeyJob
+	stopChan    chan struct{}
+	doneChan    chan struct{}
+	lifecycleMu sync.Mutex
+	started     bool
 }
 
 // NewManager creates a new Valkey manager.
@@ -49,22 +50,22 @@ func NewManager() *Manager {
 }
 
 // startBatcher starts the batch processor goroutine.
-func (m *Manager) startBatcher() {
+func (m *Manager) startBatcher() (chan valkeyJob, chan struct{}) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
-	if m.started {
-		m.mu.Unlock()
-		return
+	defer m.mu.Unlock()
+	if !m.started {
+		m.started = true
+		m.doneChan = make(chan struct{})
+		go m.batchProcessor(m.batchChan, m.stopChan, m.doneChan)
 	}
-	m.started = true
-	m.wg.Add(1) // Must be inside lock to prevent race with StopAll()
-	m.mu.Unlock()
-
-	go m.batchProcessor()
+	return m.batchChan, m.stopChan
 }
 
 // batchProcessor collects items and publishes them in batches.
-func (m *Manager) batchProcessor() {
-	defer m.wg.Done()
+func (m *Manager) batchProcessor(queue <-chan valkeyJob, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 
 	var batch []TagPublishItem
 	ticker := time.NewTicker(ValkeyBatchInterval)
@@ -92,11 +93,11 @@ func (m *Manager) batchProcessor() {
 
 	for {
 		select {
-		case <-m.stopChan:
+		case <-stop:
 			flushBatch()
 			return
 
-		case job, ok := <-m.batchChan:
+		case job, ok := <-queue:
 			if !ok {
 				flushBatch()
 				return
@@ -227,10 +228,13 @@ func (m *Manager) StartAll() int {
 
 // StopAll stops all publishers and the batcher.
 func (m *Manager) StopAll() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	// Stop batcher first
 	m.mu.Lock()
 	if m.started {
 		oldStopChan := m.stopChan
+		done := m.doneChan
 		m.stopChan = make(chan struct{})
 		m.batchChan = make(chan valkeyJob, ValkeyBatchQueueSize)
 		m.started = false
@@ -239,11 +243,6 @@ func (m *Manager) StopAll() {
 		close(oldStopChan)
 
 		// Wait for batcher with timeout
-		done := make(chan struct{})
-		go func() {
-			m.wg.Wait()
-			close(done)
-		}()
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
@@ -281,7 +280,7 @@ func (m *Manager) AnyRunning() bool {
 // For S7 PLCs, alias is the user-defined name and address is the S7 address in uppercase.
 func (m *Manager) Publish(plcName, tagName, alias, address, typeName string, value interface{}, writable bool) {
 	// Ensure batcher is running
-	m.startBatcher()
+	queue, stop := m.startBatcher()
 
 	job := valkeyJob{
 		item: TagPublishItem{
@@ -297,11 +296,17 @@ func (m *Manager) Publish(plcName, tagName, alias, address, typeName string, val
 
 	// Block until queued (with timeout) - no message dropping
 	select {
-	case m.batchChan <- job:
+	case queue <- job:
 		// Queued for batching
+	case <-stop:
+		return
 	case <-time.After(5 * time.Second):
 		debugLog("WARN: Valkey batch queue blocked >5s for %s/%s", plcName, tagName)
-		m.batchChan <- job
+		select {
+		case queue <- job:
+		case <-stop:
+			return
+		}
 	}
 }
 

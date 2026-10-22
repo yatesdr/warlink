@@ -40,10 +40,15 @@ func (s ConnectionStatus) String() string {
 	}
 }
 
+type messageWriter interface {
+	WriteMessages(context.Context, ...kafka.Message) error
+	Close() error
+}
+
 // Producer handles Kafka message production with exactly-once semantics.
 type Producer struct {
 	config  *Config
-	writers map[string]*kafka.Writer // topic -> writer
+	writers map[string]messageWriter // topic -> writer
 	status  ConnectionStatus
 	lastErr error
 	mu      sync.RWMutex
@@ -58,7 +63,7 @@ type Producer struct {
 func NewProducer(config *Config) *Producer {
 	return &Producer{
 		config:  config,
-		writers: make(map[string]*kafka.Writer),
+		writers: make(map[string]messageWriter),
 		status:  StatusDisconnected,
 	}
 }
@@ -269,7 +274,7 @@ func (p *Producer) ProduceWithRetry(ctx context.Context, topic string, key, valu
 }
 
 // getWriter returns or creates a writer for the given topic.
-func (p *Producer) getWriter(topic string) (*kafka.Writer, error) {
+func (p *Producer) getWriter(topic string) (messageWriter, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
