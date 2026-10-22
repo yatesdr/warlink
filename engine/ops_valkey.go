@@ -45,6 +45,9 @@ func (e *Engine) CreateValkey(req ValkeyCreateRequest) error {
 
 // UpdateValkey updates a Valkey server, saves config, and recreates the publisher.
 func (e *Engine) UpdateValkey(name string, req ValkeyUpdateRequest) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(valkeyRetryKey(name))
+
 	existing := e.cfg.FindValkey(name)
 	if existing == nil {
 		return fmt.Errorf("%w: Valkey server '%s'", ErrNotFound, name)
@@ -87,6 +90,9 @@ func (e *Engine) UpdateValkey(name string, req ValkeyUpdateRequest) error {
 
 // DeleteValkey removes a Valkey server from config and the running manager.
 func (e *Engine) DeleteValkey(name string) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(valkeyRetryKey(name))
+
 	e.cfg.Lock()
 	if !e.cfg.RemoveValkey(name) {
 		e.cfg.Unlock()
@@ -105,6 +111,9 @@ func (e *Engine) DeleteValkey(name string) error {
 
 // StartValkey starts a Valkey publisher.
 func (e *Engine) StartValkey(name string) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(valkeyRetryKey(name))
+
 	pub := e.valkeyMgr.Get(name)
 	if pub == nil {
 		return fmt.Errorf("%w: Valkey publisher '%s'", ErrNotFound, name)
@@ -120,6 +129,9 @@ func (e *Engine) StartValkey(name string) error {
 
 // StopValkey stops a Valkey publisher.
 func (e *Engine) StopValkey(name string) {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(valkeyRetryKey(name))
+
 	pub := e.valkeyMgr.Get(name)
 	if pub != nil {
 		pub.Stop()

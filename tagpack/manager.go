@@ -78,7 +78,7 @@ func NewManager(cfg *config.Config, provider PLCDataProvider) *Manager {
 
 	// Load packs from config
 	for i := range cfg.TagPacks {
-		m.packs[cfg.TagPacks[i].Name] = &cfg.TagPacks[i]
+		m.packs[cfg.TagPacks[i].Name] = cfg.TagPacks[i]
 	}
 
 	// Start debounce goroutine
@@ -136,7 +136,7 @@ func (m *Manager) Reload() {
 
 	m.packs = make(map[string]*config.TagPackConfig)
 	for i := range m.config.TagPacks {
-		m.packs[m.config.TagPacks[i].Name] = &m.config.TagPacks[i]
+		m.packs[m.config.TagPacks[i].Name] = m.config.TagPacks[i]
 	}
 }
 

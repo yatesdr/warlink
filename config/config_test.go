@@ -1,8 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -143,11 +146,11 @@ func TestLoadAndSave(t *testing.T) {
 
 		cfg := &Config{
 			PollRate: 500 * time.Millisecond,
-			PLCs: []PLCConfig{
+			PLCs: []*PLCConfig{
 				{Name: "TestPLC", Address: "192.168.1.100", Enabled: true},
 			},
 			REST: RESTConfig{Enabled: true, Port: 9090},
-			MQTT: []MQTTConfig{
+			MQTT: []*MQTTConfig{
 				{Name: "TestMQTT", Broker: "mqtt.local", Port: 1883},
 			},
 		}
@@ -504,5 +507,123 @@ func TestDefaultPath(t *testing.T) {
 	}
 	if !filepath.IsAbs(path) && path != "config.yaml" {
 		t.Error("expected absolute path or 'config.yaml'")
+	}
+}
+
+// Removing an entry must not change what pointers to the other entries refer
+// to; running rules, publishers and PLC workers hold these pointers.
+func TestEntryPointersSurviveRemoval(t *testing.T) {
+	c := &Config{}
+	for _, n := range []string{"A", "B", "C"} {
+		c.AddRule(RuleConfig{Name: n})
+		c.AddMQTT(MQTTConfig{Name: n})
+		c.AddValkey(ValkeyConfig{Name: n})
+		c.AddTagPack(TagPackConfig{Name: n})
+		c.AddPLC(PLCConfig{Name: n})
+	}
+	rule, mqtt, valkey, pack, plc := c.FindRule("B"), c.FindMQTT("B"), c.FindValkey("B"), c.FindTagPack("B"), c.FindPLC("B")
+
+	c.RemoveRule("A")
+	c.RemoveMQTT("A")
+	c.RemoveValkey("A")
+	c.RemoveTagPack("A")
+	c.RemovePLC("A")
+
+	for kind, name := range map[string]string{
+		"rule": rule.Name, "mqtt": mqtt.Name, "valkey": valkey.Name, "tagpack": pack.Name, "plc": plc.Name,
+	} {
+		if name != "B" {
+			t.Errorf("%s entry for B now reads as %q", kind, name)
+		}
+	}
+
+	c.UpdateRule("B", RuleConfig{Name: "B", LogicMode: RuleLogicOR})
+	if rule.LogicMode != RuleLogicOR || c.FindRule("B") != rule {
+		t.Error("UpdateRule must update the existing entry in place")
+	}
+}
+
+func TestSaveIsAtomicAndKeepsPermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("namespace: old\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	c := DefaultConfig()
+	c.Namespace = "plant1"
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Errorf("mode = %v, want existing 0600 preserved", info.Mode().Perm())
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Namespace != "plant1" {
+		t.Errorf("namespace = %q", loaded.Namespace)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Errorf("temp files left behind: %v", entries)
+	}
+}
+
+func TestConcurrentSavesProduceValidFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	c := DefaultConfig()
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c.Lock()
+			c.AddRule(RuleConfig{Name: fmt.Sprintf("r%d", i)})
+			if err := c.UnlockAndSave(path); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("config unreadable after concurrent saves: %v", err)
+	}
+	if len(loaded.Rules) != 20 {
+		t.Errorf("saved %d rules, want the newest snapshot with 20", len(loaded.Rules))
+	}
+}
+
+func TestSaveFollowsSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.yaml")
+	link := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(target, []byte("namespace: old\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	c := DefaultConfig()
+	c.Namespace = "plant1"
+	if err := c.Save(link); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink was replaced by a regular file")
+	}
+	loaded, err := Load(link)
+	if err != nil || loaded.Namespace != "plant1" {
+		t.Fatalf("namespace not saved through symlink: %v", err)
 	}
 }

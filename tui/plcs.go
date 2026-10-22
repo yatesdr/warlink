@@ -386,7 +386,10 @@ func (t *PLCsTab) discover() {
 			go func(cidr string) {
 				defer wg.Done()
 				logging.DebugLog("tui", "Discovery: scanning subnet %s", cidr)
-				devices := driver.DiscoverAll("255.255.255.255", cidr, 500*time.Millisecond, 50)
+				devices, scanErrs := driver.DiscoverAllWithReport("255.255.255.255", cidr, 500*time.Millisecond, 50)
+				for _, err := range scanErrs {
+					DebugLog("Discovery on %s: %v", cidr, err)
+				}
 				logging.DebugLog("tui", "Discovery: subnet %s returned %d devices", cidr, len(devices))
 				addToCache(devices)
 			}(cidr)
@@ -650,7 +653,10 @@ func (t *PLCsTab) showDiscoveryModal() {
 				wg.Add(1)
 				go func(cidr string) {
 					defer wg.Done()
-					devices := driver.DiscoverAll("255.255.255.255", cidr, 500*time.Millisecond, 50)
+					devices, scanErrs := driver.DiscoverAllWithReport("255.255.255.255", cidr, 500*time.Millisecond, 50)
+				for _, err := range scanErrs {
+					DebugLog("Discovery on %s: %v", cidr, err)
+				}
 					addToCache(devices)
 				}(cidr)
 			}

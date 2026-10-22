@@ -111,7 +111,7 @@ func TestFailedPollPreservesCacheTimestamp(t *testing.T) {
 				{Name: "Counter", Enabled: true},
 			},
 		},
-		Driver:          stubDriver{connected: true, readErr: fmt.Errorf("SendUnitDataTransaction: not connected")},
+		Driver:          &stubDriver{connected: true, readErr: fmt.Errorf("SendUnitDataTransaction: not connected")},
 		Values:          map[string]*TagValue{"Counter": {Name: "Counter"}},
 		Status:          StatusConnected,
 		LastPoll:        updatedAt,
@@ -126,8 +126,8 @@ func TestFailedPollPreservesCacheTimestamp(t *testing.T) {
 	if plc.LastPoll != updatedAt {
 		t.Fatalf("failed poll advanced LastPoll from %v to %v", updatedAt, plc.LastPoll)
 	}
-	if plc.Status != StatusError {
-		t.Fatalf("expected failed poll to set status error, got %v", plc.Status)
+	if plc.Status != StatusDisconnected || plc.Driver != nil {
+		t.Fatalf("expected connection error to drop the driver, got status %v driver %v", plc.Status, plc.Driver)
 	}
 }
 
@@ -141,7 +141,7 @@ func TestSuccessfulPollAdvancesCacheTimestamp(t *testing.T) {
 				{Name: "Counter", Enabled: true},
 			},
 		},
-		Driver: stubDriver{
+		Driver: &stubDriver{
 			connected: true,
 			readValues: []*driver.TagValue{
 				{Name: "Counter", Value: int32(514), StableValue: int32(514)},

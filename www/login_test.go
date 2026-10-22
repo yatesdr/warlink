@@ -159,3 +159,21 @@ func TestLoginRedirectsToChangePassword(t *testing.T) {
 		t.Errorf("expected 200 for change-password page, got %d (Location: %s)", resp2.StatusCode, resp2.Header.Get("Location"))
 	}
 }
+
+func TestCoerceWriteValueKeepsPrecision(t *testing.T) {
+	cases := []struct {
+		in   interface{}
+		want interface{}
+	}{
+		{float64(1), int32(1)},         // DINT/BOOL path unchanged
+		{float64(-5), int32(-5)},       // DINT path unchanged
+		{float64(5e9), int64(5e9)},     // LINT no longer mangled
+		{float64(23.7), float64(23.7)}, // LREAL no longer cut to float32
+	}
+	for _, c := range cases {
+		got := coerceWriteValue(c.in)
+		if got != c.want {
+			t.Errorf("coerceWriteValue(%v) = %v (%T), want %v (%T)", c.in, got, got, c.want, c.want)
+		}
+	}
+}

@@ -279,7 +279,9 @@ func (t *RulesTab) Refresh() {
 
 	// Sort rules by name
 	rules := make([]config.RuleConfig, len(t.app.config.Rules))
-	copy(rules, t.app.config.Rules)
+	for i, r := range t.app.config.Rules {
+		rules[i] = *r
+	}
 	sort.Slice(rules, func(i, j int) bool {
 		return rules[i].Name < rules[j].Name
 	})

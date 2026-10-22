@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"sync"
 
 	"github.com/gdamore/tcell/v2"
@@ -260,8 +261,17 @@ func (s *Server) handleSession(conn *gossh.ServerConn, channel gossh.Channel, re
 
 	remoteAddr := conn.RemoteAddr().String()
 
+	// A malformed request must end this session, not the whole service.
+	defer func() {
+		if r := recover(); r != nil {
+			tui.DebugLogSSH("Panic handling session from %s: %v\n%s", remoteAddr, r, debug.Stack())
+			session.Close()
+		}
+	}()
+
 	// Process session requests (pty-req, shell, window-change)
 	ptyRequested := false
+	sessionStarted := false
 
 	for req := range requests {
 		switch req.Type {
@@ -286,7 +296,8 @@ func (s *Server) handleSession(conn *gossh.ServerConn, channel gossh.Channel, re
 			}
 
 			// Start session handling once we have both pty and shell
-			if ptyRequested {
+			if ptyRequested && !sessionStarted {
+				sessionStarted = true
 				go s.runSession(session)
 			}
 
@@ -321,6 +332,24 @@ func (s *Server) handleSession(conn *gossh.ServerConn, channel gossh.Channel, re
 // runSession runs the main session loop with an independent TUI.
 func (s *Server) runSession(session *Session) {
 	remoteAddr := session.RemoteAddr().String()
+
+	// A panic in one operator's TUI must end only that session. tview cleans
+	// up the screen and re-panics, so it is caught here; the App is shut down
+	// so its listeners stop referencing it.
+	var app *tui.App
+	defer func() {
+		if r := recover(); r != nil {
+			tui.DebugLogSSH("TUI panic for %s: %v\n%s", remoteAddr, r, debug.Stack())
+			if app != nil {
+				func() {
+					defer func() { recover() }()
+					app.Shutdown()
+				}()
+			}
+			session.CloseConnection()
+			s.cleanupSession(session, remoteAddr)
+		}
+	}()
 	tui.DebugLogSSH("Session started from %s (term=%s, size=%dx%d)",
 		remoteAddr, session.ptyReq.Term, session.ptyReq.Width, session.ptyReq.Height)
 
@@ -351,7 +380,7 @@ func (s *Server) runSession(session *Session) {
 	}
 
 	// Create independent TUI instance with shared backend
-	app, err := tui.NewAppWithSharedBackend(screen, s.managers)
+	app, err = tui.NewAppWithSharedBackend(screen, s.managers)
 	if err != nil {
 		tui.DebugLogSSH("Failed to create TUI for %s: %v", remoteAddr, err)
 		s.cleanupSession(session, remoteAddr)
@@ -411,8 +440,9 @@ func parsePtyRequest(payload []byte) (*ptyRequest, error) {
 		return nil, fmt.Errorf("payload too short")
 	}
 
+	// Compare in uint64: 4+termLen+16 overflows uint32 for huge termLen.
 	termLen := binary.BigEndian.Uint32(payload[0:4])
-	if len(payload) < int(4+termLen+16) {
+	if uint64(len(payload)) < 4+uint64(termLen)+16 {
 		return nil, fmt.Errorf("payload too short for term")
 	}
 
@@ -425,8 +455,8 @@ func parsePtyRequest(payload []byte) (*ptyRequest, error) {
 
 	return &ptyRequest{
 		Term:   term,
-		Width:  width,
-		Height: height,
+		Width:  uint32(clampDimension(width)),
+		Height: uint32(clampDimension(height)),
 	}, nil
 }
 
@@ -441,9 +471,20 @@ func parseWindowChange(payload []byte) (Window, error) {
 	height := binary.BigEndian.Uint32(payload[4:8])
 
 	return Window{
-		Width:  int(width),
-		Height: int(height),
+		Width:  clampDimension(width),
+		Height: clampDimension(height),
 	}, nil
+}
+
+// maxTerminalDimension bounds client-reported terminal sizes; the screen
+// allocates width*height cells, so absurd values would exhaust memory.
+const maxTerminalDimension = 1000
+
+func clampDimension(v uint32) int {
+	if v > maxTerminalDimension {
+		return maxTerminalDimension
+	}
+	return int(v)
 }
 
 // createScreenFromTty creates a tcell screen from an SSHChannelTty.

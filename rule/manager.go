@@ -246,9 +246,9 @@ func (m *Manager) GetRuleStatus(name string) (Status, error, int64, time.Time) {
 }
 
 // LoadFromConfig loads rules from configuration.
-func (m *Manager) LoadFromConfig(configs []config.RuleConfig) {
+func (m *Manager) LoadFromConfig(configs []*config.RuleConfig) {
 	for i := range configs {
-		if err := m.AddRule(&configs[i]); err != nil {
+		if err := m.AddRule(configs[i]); err != nil {
 			m.log("error adding rule %s: %v", configs[i].Name, err)
 		}
 	}

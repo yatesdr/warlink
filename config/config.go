@@ -42,26 +42,46 @@ const (
 // Config holds the complete application configuration.
 type Config struct {
 	Namespace string           `yaml:"namespace"` // Required: instance namespace for topic/key isolation
-	PLCs      []PLCConfig      `yaml:"plcs"`
+	PLCs      []*PLCConfig     `yaml:"plcs"`
 	REST      RESTConfig       `yaml:"rest,omitempty"` // Deprecated: use Web instead
 	Web       WebConfig        `yaml:"web"`
-	MQTT      []MQTTConfig     `yaml:"mqtt"`
-	Valkey    []ValkeyConfig   `yaml:"valkey,omitempty"`
+	MQTT      []*MQTTConfig    `yaml:"mqtt"`
+	Valkey    []*ValkeyConfig  `yaml:"valkey,omitempty"`
 	Kafka     []KafkaConfig    `yaml:"kafka,omitempty"`
-	Rules     []RuleConfig     `yaml:"rules,omitempty"`
-	TagPacks  []TagPackConfig  `yaml:"tag_packs,omitempty"`
+	Rules     []*RuleConfig    `yaml:"rules,omitempty"`
+	TagPacks  []*TagPackConfig `yaml:"tag_packs,omitempty"`
 	PollRate  time.Duration    `yaml:"poll_rate"`
 	UI        UIConfig         `yaml:"ui,omitempty"`
 
-	// Data mutex protects all config fields against concurrent access.
+	// Locks, listeners and save bookkeeping live behind a pointer so that
+	// yaml.Marshal, which reads the whole struct, never touches a mutex that
+	// another goroutine is acquiring. Access through c.st().
+	state atomic.Pointer[configState]
+}
+
+// configState holds Config's synchronization and listener state.
+type configState struct {
+	// dataMu protects all config fields against concurrent access.
 	// Callers that modify config should Lock(), modify, then call UnlockAndSave().
 	// Save() acquires the lock internally for callers that don't hold it.
-	dataMu sync.Mutex `yaml:"-"`
+	dataMu sync.Mutex
 
-	// Change listeners (not serialized)
-	changeListeners map[ConfigListenerID]func() `yaml:"-"`
-	listenersMu     sync.RWMutex                `yaml:"-"`
-	listenerCounter uint64                      `yaml:"-"`
+	// saveSeq numbers marshalled snapshots so overlapping saves are written in
+	// order (see fileWrites). Guarded by dataMu.
+	saveSeq uint64
+
+	changeListeners map[ConfigListenerID]func()
+	listenersMu     sync.RWMutex
+	listenerCounter uint64
+}
+
+// st returns the config's state, creating it on first use.
+func (c *Config) st() *configState {
+	if s := c.state.Load(); s != nil {
+		return s
+	}
+	c.state.CompareAndSwap(nil, &configState{changeListeners: make(map[ConfigListenerID]func())})
+	return c.state.Load()
 }
 
 // TagPackConfig holds configuration for a Tag Pack.
@@ -276,7 +296,7 @@ type RuleConfig struct {
 // DefaultConfig returns a configuration with sensible defaults.
 func DefaultConfig() *Config {
 	return &Config{
-		PLCs:     []PLCConfig{},
+		PLCs:     []*PLCConfig{},
 		PollRate: time.Second,
 		Web: WebConfig{
 			Enabled: true,
@@ -289,10 +309,10 @@ func DefaultConfig() *Config {
 				Enabled: true,
 			},
 		},
-		MQTT:     []MQTTConfig{},
-		Valkey:   []ValkeyConfig{},
+		MQTT:     []*MQTTConfig{},
+		Valkey:   []*ValkeyConfig{},
 		Kafka:    []KafkaConfig{},
-		Rules:    []RuleConfig{},
+		Rules:    []*RuleConfig{},
 	}
 }
 
@@ -300,7 +320,7 @@ func DefaultConfig() *Config {
 func (c *Config) FindMQTT(name string) *MQTTConfig {
 	for i := range c.MQTT {
 		if c.MQTT[i].Name == name {
-			return &c.MQTT[i]
+			return c.MQTT[i]
 		}
 	}
 	return nil
@@ -308,7 +328,7 @@ func (c *Config) FindMQTT(name string) *MQTTConfig {
 
 // AddMQTT adds a new MQTT configuration.
 func (c *Config) AddMQTT(mqtt MQTTConfig) {
-	c.MQTT = append(c.MQTT, mqtt)
+	c.MQTT = append(c.MQTT, &mqtt)
 }
 
 // RemoveMQTT removes an MQTT config by name.
@@ -326,7 +346,7 @@ func (c *Config) RemoveMQTT(name string) bool {
 func (c *Config) UpdateMQTT(name string, updated MQTTConfig) bool {
 	for i, m := range c.MQTT {
 		if m.Name == name {
-			c.MQTT[i] = updated
+			*c.MQTT[i] = updated
 			return true
 		}
 	}
@@ -337,7 +357,7 @@ func (c *Config) UpdateMQTT(name string, updated MQTTConfig) bool {
 func (c *Config) FindValkey(name string) *ValkeyConfig {
 	for i := range c.Valkey {
 		if c.Valkey[i].Name == name {
-			return &c.Valkey[i]
+			return c.Valkey[i]
 		}
 	}
 	return nil
@@ -345,7 +365,7 @@ func (c *Config) FindValkey(name string) *ValkeyConfig {
 
 // AddValkey adds a new Valkey configuration.
 func (c *Config) AddValkey(valkey ValkeyConfig) {
-	c.Valkey = append(c.Valkey, valkey)
+	c.Valkey = append(c.Valkey, &valkey)
 }
 
 // RemoveValkey removes a Valkey config by name.
@@ -363,7 +383,7 @@ func (c *Config) RemoveValkey(name string) bool {
 func (c *Config) UpdateValkey(name string, updated ValkeyConfig) bool {
 	for i, v := range c.Valkey {
 		if v.Name == name {
-			c.Valkey[i] = updated
+			*c.Valkey[i] = updated
 			return true
 		}
 	}
@@ -395,6 +415,7 @@ func Load(path string) (*Config, error) {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
 		}
+		cfg.dropNilEntries()
 	}
 
 	// Migrate legacy REST config to Web config
@@ -426,37 +447,56 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// dropNilEntries removes null list items (e.g. a bare "-" in YAML) so callers
+// can dereference every entry.
+func (c *Config) dropNilEntries() {
+	c.PLCs = compact(c.PLCs)
+	c.MQTT = compact(c.MQTT)
+	c.Valkey = compact(c.Valkey)
+	c.Rules = compact(c.Rules)
+	c.TagPacks = compact(c.TagPacks)
+}
+
+func compact[T any](items []*T) []*T {
+	out := items[:0]
+	for _, item := range items {
+		if item != nil {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 // AddOnChangeListener registers a callback to be called when the config is saved.
 // Returns an ID that can be used to remove the listener later.
 func (c *Config) AddOnChangeListener(cb func()) ConfigListenerID {
-	c.listenersMu.Lock()
-	defer c.listenersMu.Unlock()
+	st := c.st()
+	st.listenersMu.Lock()
+	defer st.listenersMu.Unlock()
 
-	if c.changeListeners == nil {
-		c.changeListeners = make(map[ConfigListenerID]func())
-	}
-
-	id := ConfigListenerID(fmt.Sprintf("listener-%d", atomic.AddUint64(&c.listenerCounter, 1)))
-	c.changeListeners[id] = cb
+	id := ConfigListenerID(fmt.Sprintf("listener-%d", atomic.AddUint64(&st.listenerCounter, 1)))
+	st.changeListeners[id] = cb
 	return id
 }
 
 // RemoveOnChangeListener removes a previously registered listener.
 func (c *Config) RemoveOnChangeListener(id ConfigListenerID) {
-	c.listenersMu.Lock()
-	defer c.listenersMu.Unlock()
+	st := c.st()
+	st.listenersMu.Lock()
+	defer st.listenersMu.Unlock()
 
-	delete(c.changeListeners, id)
+	delete(st.changeListeners, id)
 }
 
 // notifyChangeListeners calls all registered change listeners.
 func (c *Config) notifyChangeListeners() {
-	c.listenersMu.RLock()
-	listeners := make([]func(), 0, len(c.changeListeners))
-	for _, cb := range c.changeListeners {
+	st := c.st()
+	st.listenersMu.RLock()
+	listeners := make([]func(), 0, len(st.changeListeners))
+	for _, cb := range st.changeListeners {
 		listeners = append(listeners, cb)
 	}
-	c.listenersMu.RUnlock()
+	st.listenersMu.RUnlock()
 
 	// Call listeners outside the lock to avoid deadlocks
 	for _, cb := range listeners {
@@ -466,16 +506,16 @@ func (c *Config) notifyChangeListeners() {
 
 // Lock acquires the config data mutex for exclusive access.
 // Use this before modifying config fields, then call UnlockAndSave.
-func (c *Config) Lock() { c.dataMu.Lock() }
+func (c *Config) Lock() { c.st().dataMu.Lock() }
 
 // Unlock releases the config data mutex without saving.
 // Prefer UnlockAndSave when modifications were made.
-func (c *Config) Unlock() { c.dataMu.Unlock() }
+func (c *Config) Unlock() { c.st().dataMu.Unlock() }
 
 // Save acquires the lock, marshals, writes, and notifies.
 // Use this when the caller does not already hold the lock.
 func (c *Config) Save(path string) error {
-	c.dataMu.Lock()
+	c.Lock()
 	return c.saveLocked(path)
 }
 
@@ -486,20 +526,31 @@ func (c *Config) UnlockAndSave(path string) error {
 }
 
 // saveLocked marshals config (lock must be held), unlocks, then writes and notifies.
+// Each snapshot gets a sequence number so that when saves overlap, an older
+// snapshot never overwrites a newer one on disk.
 func (c *Config) saveLocked(path string) error {
 	data, err := yaml.Marshal(c)
-	c.dataMu.Unlock() // Release lock after marshal, before I/O
+	st := c.st()
+	st.saveSeq++
+	seq := st.saveSeq
+	st.dataMu.Unlock() // Release lock after marshal, before I/O
 
 	if err != nil {
 		return err
 	}
 
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+	fileWrites.mu.Lock()
+	if seq < fileWrites.written[c] {
+		// A newer snapshot has already been written.
+		fileWrites.mu.Unlock()
+		return nil
 	}
-
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	err = writeFileAtomic(path, data)
+	if err == nil {
+		fileWrites.written[c] = seq
+	}
+	fileWrites.mu.Unlock()
+	if err != nil {
 		return err
 	}
 
@@ -508,11 +559,72 @@ func (c *Config) saveLocked(path string) error {
 	return nil
 }
 
+// fileWrites serializes config file writes and records the newest snapshot
+// written per Config. It lives outside Config because yaml.Marshal reads the
+// whole struct while another save may be writing.
+var fileWrites = struct {
+	mu      sync.Mutex
+	written map[*Config]uint64
+}{written: make(map[*Config]uint64)}
+
+// writeFileAtomic replaces path with data so that a crash or power loss leaves
+// either the old or the new file, never a truncated one. An existing file's
+// permissions are preserved.
+func writeFileAtomic(path string, data []byte) error {
+	// If the config file is a symlink, replace its target, not the link.
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	mode := os.FileMode(0644)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op once renamed
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+
+	// Persist the rename itself. Directories can't be synced on Windows, so
+	// failures here are ignored.
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
 // FindPLC returns the PLC config with the given name, or nil if not found.
 func (c *Config) FindPLC(name string) *PLCConfig {
 	for i := range c.PLCs {
 		if c.PLCs[i].Name == name {
-			return &c.PLCs[i]
+			return c.PLCs[i]
 		}
 	}
 	return nil
@@ -520,7 +632,7 @@ func (c *Config) FindPLC(name string) *PLCConfig {
 
 // AddPLC adds a new PLC configuration.
 func (c *Config) AddPLC(plc PLCConfig) {
-	c.PLCs = append(c.PLCs, plc)
+	c.PLCs = append(c.PLCs, &plc)
 }
 
 // RemovePLC removes a PLC by name.
@@ -538,7 +650,7 @@ func (c *Config) RemovePLC(name string) bool {
 func (c *Config) UpdatePLC(name string, updated PLCConfig) bool {
 	for i, plc := range c.PLCs {
 		if plc.Name == name {
-			c.PLCs[i] = updated
+			*c.PLCs[i] = updated
 			return true
 		}
 	}
@@ -586,7 +698,7 @@ func (c *Config) UpdateKafka(name string, updated KafkaConfig) bool {
 func (c *Config) FindRule(name string) *RuleConfig {
 	for i := range c.Rules {
 		if c.Rules[i].Name == name {
-			return &c.Rules[i]
+			return c.Rules[i]
 		}
 	}
 	return nil
@@ -594,7 +706,7 @@ func (c *Config) FindRule(name string) *RuleConfig {
 
 // AddRule adds a new Rule configuration.
 func (c *Config) AddRule(rule RuleConfig) {
-	c.Rules = append(c.Rules, rule)
+	c.Rules = append(c.Rules, &rule)
 }
 
 // RemoveRule removes a Rule config by name.
@@ -612,7 +724,7 @@ func (c *Config) RemoveRule(name string) bool {
 func (c *Config) UpdateRule(name string, updated RuleConfig) bool {
 	for i, r := range c.Rules {
 		if r.Name == name {
-			c.Rules[i] = updated
+			*c.Rules[i] = updated
 			return true
 		}
 	}
@@ -623,7 +735,7 @@ func (c *Config) UpdateRule(name string, updated RuleConfig) bool {
 func (c *Config) FindTagPack(name string) *TagPackConfig {
 	for i := range c.TagPacks {
 		if c.TagPacks[i].Name == name {
-			return &c.TagPacks[i]
+			return c.TagPacks[i]
 		}
 	}
 	return nil
@@ -631,7 +743,7 @@ func (c *Config) FindTagPack(name string) *TagPackConfig {
 
 // AddTagPack adds a new TagPack configuration.
 func (c *Config) AddTagPack(pack TagPackConfig) {
-	c.TagPacks = append(c.TagPacks, pack)
+	c.TagPacks = append(c.TagPacks, &pack)
 }
 
 // RemoveTagPack removes a TagPack config by name.
@@ -649,7 +761,7 @@ func (c *Config) RemoveTagPack(name string) bool {
 func (c *Config) UpdateTagPack(name string, updated TagPackConfig) bool {
 	for i, p := range c.TagPacks {
 		if p.Name == name {
-			c.TagPacks[i] = updated
+			*c.TagPacks[i] = updated
 			return true
 		}
 	}

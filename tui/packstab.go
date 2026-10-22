@@ -347,7 +347,7 @@ func (t *PacksTab) Refresh() {
 
 	// Add packs to table
 	for i, idx := range indices {
-		cfg := &t.app.config.TagPacks[idx]
+		cfg := t.app.config.TagPacks[idx]
 		row := i + 1
 
 		// Status indicator - use fixed colors (theme-independent)

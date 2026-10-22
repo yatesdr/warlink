@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -30,6 +31,11 @@ type WebServer interface {
 
 // App is the main TUI application.
 type App struct {
+	// Coalesce refreshes triggered from background events: at most one
+	// queued per kind, and the notifying goroutine never waits on the UI.
+	plcRefreshPending   atomic.Bool
+	debugRefreshPending atomic.Bool
+
 	app                *tview.Application
 	pages              *tview.Pages
 	tabs               *tview.TextView
@@ -157,25 +163,37 @@ func NewAppWithSharedBackend(screen tcell.Screen, managers SharedManagers) (*App
 	return a, nil
 }
 
+// queuePLCRefresh schedules a refresh of the PLC and browser tabs without
+// blocking the caller. Bursts of status changes collapse into one refresh.
+func (a *App) queuePLCRefresh() {
+	if !a.plcRefreshPending.CompareAndSwap(false, true) {
+		return
+	}
+	go a.app.QueueUpdateDraw(func() {
+		a.plcRefreshPending.Store(false)
+		if a.plcsTab != nil {
+			a.plcsTab.Refresh()
+		}
+		if a.browserTab != nil {
+			a.browserTab.Refresh()
+		}
+	})
+}
+
 // registerListeners registers this app with the multi-listener pattern on shared managers.
 func (a *App) registerListeners() {
 	// Register for PLC changes
-	a.changeListenerID = a.manager.AddOnChangeListener(func() {
-		a.app.QueueUpdateDraw(func() {
-			if a.plcsTab != nil {
-				a.plcsTab.Refresh()
-			}
-			if a.browserTab != nil {
-				a.browserTab.Refresh()
-			}
-		})
-	})
+	a.changeListenerID = a.manager.AddOnChangeListener(a.queuePLCRefresh)
 
 	// Register for debug log updates if the store exists
 	store := GetDebugStore()
 	if store != nil {
 		a.debugListenerID = store.Subscribe(func(msg LogMessage) {
+			if !a.debugRefreshPending.CompareAndSwap(false, true) {
+				return
+			}
 			a.app.QueueUpdateDraw(func() {
+				a.debugRefreshPending.Store(false)
 				if a.debugTab != nil {
 					a.debugTab.Refresh()
 				}
@@ -776,12 +794,9 @@ func (a *App) Run() error {
 	// In daemon mode, registerListeners() sets up multi-listener callbacks instead.
 	// Using legacy callbacks in daemon mode causes races when sessions disconnect.
 	if !a.daemonMode {
-		a.manager.SetOnChange(func() {
-			a.app.QueueUpdateDraw(func() {
-				a.plcsTab.Refresh()
-				a.browserTab.Refresh()
-			})
-		})
+		// Called from plcman's batching loop, which also drives publishing,
+		// so it must not wait for the UI goroutine.
+		a.manager.SetOnChange(a.queuePLCRefresh)
 
 		a.manager.SetOnLog(func(format string, args ...interface{}) {
 			DebugLog(format, args...)

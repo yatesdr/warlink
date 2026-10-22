@@ -45,14 +45,44 @@ func (p *plcDataProvider) GetPLCMetadata(plcName string) tagpack.PLCMetadata {
 }
 
 // setupValueChangeHandlers sets up the value change callback for publishing to MQTT, Valkey, and Kafka.
-func setupValueChangeHandlers(manager *plcman.Manager, mqttMgr *mqtt.Manager, valkeyMgr *valkey.Manager, kafkaMgr *kafka.Manager, packMgr *tagpack.Manager) {
-	manager.SetOnValueChange(func(changes []plcman.ValueChange) {
-		mqttRunning := mqttMgr.AnyRunning()
-		valkeyRunning := valkeyMgr.AnyRunning()
-		kafkaPublishing := kafkaMgr.AnyPublishing()
+// Each service gets its own ordered queue, so a slow or unreachable broker
+// neither blocks the PLC poll pipeline nor delays the other services.
+func setupValueChangeHandlers(manager *plcman.Manager, mqttMgr *mqtt.Manager, valkeyMgr *valkey.Manager, kafkaMgr *kafka.Manager, packMgr *tagpack.Manager, logFn LogFunc, stop <-chan struct{}) {
+	mqttQueue := newPublishQueue("MQTT", func(changes []plcman.ValueChange) {
+		if !mqttMgr.AnyRunning() {
+			return
+		}
+		for _, c := range changes {
+			if !c.NoMQTT {
+				mqttMgr.Publish(c.PLCName, c.TagName, c.Alias, c.Address, c.TypeName, c.Value, true)
+			}
+		}
+	}, logFn, stop)
 
-		logging.DebugLog("engine", "OnValueChange: %d changes, MQTT: %v, Valkey: %v, Kafka: %v",
-			len(changes), mqttRunning, valkeyRunning, kafkaPublishing)
+	valkeyQueue := newPublishQueue("Valkey", func(changes []plcman.ValueChange) {
+		if !valkeyMgr.AnyRunning() {
+			return
+		}
+		for _, c := range changes {
+			if !c.NoValkey {
+				valkeyMgr.Publish(c.PLCName, c.TagName, c.Alias, c.Address, c.TypeName, c.Value, c.Writable)
+			}
+		}
+	}, logFn, stop)
+
+	kafkaQueue := newPublishQueue("Kafka", func(changes []plcman.ValueChange) {
+		if !kafkaMgr.AnyPublishing() {
+			return
+		}
+		for _, c := range changes {
+			if !c.NoKafka {
+				kafkaMgr.Publish(c.PLCName, c.TagName, c.Alias, c.Address, c.TypeName, c.Value, c.Writable, true)
+			}
+		}
+	}, logFn, stop)
+
+	manager.SetOnValueChange(func(changes []plcman.ValueChange) {
+		logging.DebugLog("engine", "OnValueChange: %d changes", len(changes))
 
 		changesCopy := make([]plcman.ValueChange, len(changes))
 		copy(changesCopy, changes)
@@ -65,39 +95,9 @@ func setupValueChangeHandlers(manager *plcman.Manager, mqttMgr *mqtt.Manager, va
 			packMgr.OnTagChanges(plcName, tags)
 		}
 
-		if !mqttRunning && !valkeyRunning && !kafkaPublishing {
-			return
-		}
-
-		if mqttRunning {
-			go func() {
-				for _, c := range changesCopy {
-					if !c.NoMQTT {
-						mqttMgr.Publish(c.PLCName, c.TagName, c.Alias, c.Address, c.TypeName, c.Value, true)
-					}
-				}
-			}()
-		}
-
-		if valkeyRunning {
-			go func() {
-				for _, c := range changesCopy {
-					if !c.NoValkey {
-						valkeyMgr.Publish(c.PLCName, c.TagName, c.Alias, c.Address, c.TypeName, c.Value, c.Writable)
-					}
-				}
-			}()
-		}
-
-		if kafkaPublishing {
-			go func() {
-				for _, c := range changesCopy {
-					if !c.NoKafka {
-						kafkaMgr.Publish(c.PLCName, c.TagName, c.Alias, c.Address, c.TypeName, c.Value, c.Writable, true)
-					}
-				}
-			}()
-		}
+		mqttQueue.enqueue(changesCopy)
+		valkeyQueue.enqueue(changesCopy)
+		kafkaQueue.enqueue(changesCopy)
 	})
 }
 

@@ -3,6 +3,7 @@ package www
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"github.com/yatesdr/plcio/ads"
 	"warlink/config"
 	"github.com/yatesdr/plcio/driver"
+	"github.com/yatesdr/plcio/logging"
 	"warlink/engine"
 	"github.com/yatesdr/plcio/logix"
 	"github.com/yatesdr/plcio/omron"
@@ -513,15 +515,20 @@ func (h *Handlers) handleTagWrite(w http.ResponseWriter, r *http.Request) {
 
 // coerceWriteValue converts JSON-decoded values to typed Go values that
 // PLC drivers expect. JSON decoding produces float64 for numbers and
-// []interface{} for arrays; drivers need int32/float32/typed slices.
+// []interface{} for arrays; drivers need typed values and slices. Integers
+// that fit in 32 bits stay int32 (DINT is most common); wider integers and
+// fractional values keep full precision, and plcio range-checks them against
+// the tag's actual type.
 func coerceWriteValue(v interface{}) interface{} {
 	switch val := v.(type) {
 	case float64:
-		// If it looks like an integer, send as int32 (DINT is most common)
 		if val == float64(int32(val)) {
 			return int32(val)
 		}
-		return float32(val)
+		if val == math.Trunc(val) && val >= math.MinInt64 && val < math.MaxInt64 {
+			return int64(val)
+		}
+		return val
 	case []interface{}:
 		if len(val) == 0 {
 			return val
@@ -569,9 +576,9 @@ func coerceWriteValue(v interface{}) interface{} {
 			return out
 		}
 		if allFloat {
-			out := make([]float32, len(val))
+			out := make([]float64, len(val))
 			for i, e := range val {
-				out[i] = float32(e.(float64))
+				out[i] = e.(float64)
 			}
 			return out
 		}
@@ -616,7 +623,10 @@ func (h *Handlers) handleDiscoverPLCs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Perform discovery (5 second timeout, 50 concurrent connections)
-	devices := driver.DiscoverAll("255.255.255.255", scanCIDR, 5*time.Second, 50)
+	devices, scanErrs := driver.DiscoverAllWithReport("255.255.255.255", scanCIDR, 5*time.Second, 50)
+	for _, err := range scanErrs {
+		logging.DebugLog("www", "discovery on %s: %v", scanCIDR, err)
+	}
 
 	// Convert to response format
 	response := make([]DiscoveredPLCResponse, 0, len(devices))

@@ -39,6 +39,8 @@ type Engine struct {
 
 	Events *EventBus
 
+	bootRetry *bootRetry
+
 	stopChan chan struct{}
 }
 
@@ -53,6 +55,7 @@ func New(c Config) *Engine {
 		configPath: c.ConfigPath,
 		logFn:      logFn,
 		Events:     NewEventBus(),
+		bootRetry:  newBootRetry(),
 		stopChan:   make(chan struct{}),
 	}
 }
@@ -116,13 +119,19 @@ func (e *Engine) Start() {
 	e.ruleMgr.SetNamespace(cfg.Namespace)
 
 	// Wire value change handlers
-	setupValueChangeHandlers(e.plcMan, e.mqttMgr, e.valkeyMgr, e.kafkaMgr, e.packMgr)
+	setupValueChangeHandlers(e.plcMan, e.mqttMgr, e.valkeyMgr, e.kafkaMgr, e.packMgr, e.logFn, e.stopChan)
 
 	// Wire write handlers
 	setupWriteHandlers(cfg, e.plcMan, e.mqttMgr, e.valkeyMgr, e.kafkaMgr)
 
 	// Set PLC names for MQTT write subscriptions
 	e.updateMQTTPLCNamesInternal()
+
+	// Republish current values after an MQTT broker reconnect, in case the
+	// broker restarted and lost its retained messages
+	e.mqttMgr.SetOnReconnect(func() {
+		e.forcePublishAllValuesToMQTT()
+	})
 
 	// Set up Valkey on-connect callback for initial sync
 	e.valkeyMgr.SetOnConnectCallback(func() {
@@ -140,22 +149,9 @@ func (e *Engine) Start() {
 	// Auto-connect enabled PLCs
 	e.plcMan.ConnectEnabled()
 
-	// Auto-start enabled MQTT publishers
-	go func() {
-		if started := e.mqttMgr.StartAll(); started > 0 {
-			e.forcePublishAllValuesToMQTT()
-		}
-	}()
-
-	// Auto-start enabled Valkey publishers
-	go func() {
-		if started := e.valkeyMgr.StartAll(); started > 0 {
-			e.forcePublishAllValuesToValkey()
-		}
-	}()
-
-	// Auto-connect enabled Kafka clusters
-	go e.kafkaMgr.ConnectEnabled()
+	// Auto-start enabled MQTT, Valkey and Kafka services, retrying any that
+	// are unreachable at boot
+	e.startEnabledServices()
 
 	// Set up rule logging + auto-start
 	e.ruleMgr.SetLogFunc(func(format string, args ...interface{}) {

@@ -54,6 +54,9 @@ func (e *Engine) CreateMQTT(req MQTTCreateRequest) error {
 
 // UpdateMQTT updates an MQTT broker, saves config, and recreates the publisher.
 func (e *Engine) UpdateMQTT(name string, req MQTTUpdateRequest) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(mqttRetryKey(name))
+
 	existing := e.cfg.FindMQTT(name)
 	if existing == nil {
 		return fmt.Errorf("%w: MQTT broker '%s'", ErrNotFound, name)
@@ -101,6 +104,9 @@ func (e *Engine) UpdateMQTT(name string, req MQTTUpdateRequest) error {
 
 // DeleteMQTT removes an MQTT broker from config and the running manager.
 func (e *Engine) DeleteMQTT(name string) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(mqttRetryKey(name))
+
 	e.cfg.Lock()
 	if !e.cfg.RemoveMQTT(name) {
 		e.cfg.Unlock()
@@ -119,6 +125,9 @@ func (e *Engine) DeleteMQTT(name string) error {
 
 // StartMQTT starts an MQTT publisher.
 func (e *Engine) StartMQTT(name string) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(mqttRetryKey(name))
+
 	pub := e.mqttMgr.Get(name)
 	if pub == nil {
 		return fmt.Errorf("%w: MQTT publisher '%s'", ErrNotFound, name)
@@ -134,6 +143,9 @@ func (e *Engine) StartMQTT(name string) error {
 
 // StopMQTT stops an MQTT publisher.
 func (e *Engine) StopMQTT(name string) {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(mqttRetryKey(name))
+
 	pub := e.mqttMgr.Get(name)
 	if pub != nil {
 		pub.Stop()

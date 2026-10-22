@@ -113,12 +113,12 @@ func (m *Manager) batchProcessor() {
 }
 
 // LoadFromConfig loads publishers from configuration.
-func (m *Manager) LoadFromConfig(configs []config.ValkeyConfig, ns string) {
+func (m *Manager) LoadFromConfig(configs []*config.ValkeyConfig, ns string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	for i := range configs {
-		pub := NewPublisher(&configs[i], ns)
+		pub := NewPublisher(configs[i], ns)
 		pub.SetWriteHandler(m.writeHandler)
 		pub.SetWriteValidator(m.writeValidator)
 		pub.SetTagTypeLookup(m.tagTypeLookup)

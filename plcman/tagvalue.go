@@ -5,6 +5,7 @@ import (
 	"github.com/yatesdr/plcio/driver"
 	"github.com/yatesdr/plcio/logix"
 	"github.com/yatesdr/plcio/omron"
+	"github.com/yatesdr/plcio/pccc"
 	"github.com/yatesdr/plcio/s7"
 )
 
@@ -41,6 +42,8 @@ func (v *TagValue) TypeName() string {
 		return ads.TypeName(v.DataType)
 	case "omron":
 		return omron.TypeName(v.DataType)
+	case "slc500", "plc5", "micrologix":
+		return pccc.TypeName(v.DataType)
 	default:
 		return logix.TypeName(v.DataType)
 	}

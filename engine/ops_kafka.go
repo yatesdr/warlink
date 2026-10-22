@@ -60,6 +60,9 @@ func (e *Engine) CreateKafka(req KafkaCreateRequest) error {
 
 // UpdateKafka updates a Kafka cluster, saves config, and recreates the producer.
 func (e *Engine) UpdateKafka(name string, req KafkaUpdateRequest) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(kafkaRetryKey(name))
+
 	if len(req.Brokers) == 0 {
 		return fmt.Errorf("%w: at least one broker is required", ErrInvalidInput)
 	}
@@ -118,6 +121,9 @@ func (e *Engine) UpdateKafka(name string, req KafkaUpdateRequest) error {
 
 // DeleteKafka removes a Kafka cluster from config and the running manager.
 func (e *Engine) DeleteKafka(name string) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(kafkaRetryKey(name))
+
 	e.cfg.Lock()
 	if !e.cfg.RemoveKafka(name) {
 		e.cfg.Unlock()
@@ -136,6 +142,9 @@ func (e *Engine) DeleteKafka(name string) error {
 
 // ConnectKafka connects a Kafka cluster.
 func (e *Engine) ConnectKafka(name string) error {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(kafkaRetryKey(name))
+
 	if err := e.kafkaMgr.Connect(name); err != nil {
 		return err
 	}
@@ -145,6 +154,9 @@ func (e *Engine) ConnectKafka(name string) error {
 
 // DisconnectKafka disconnects a Kafka cluster.
 func (e *Engine) DisconnectKafka(name string) {
+	// A manual action overrides retrying a service that failed at boot.
+	e.bootRetry.cancel(kafkaRetryKey(name))
+
 	e.kafkaMgr.Disconnect(name)
 	e.emit(EventKafkaDisconnected, ServiceEvent{Name: name})
 }

@@ -68,6 +68,13 @@ type ManagedPLC struct {
 	LastPoll        time.Time
 	valuesUpdatedAt time.Time
 	mu              sync.RWMutex
+
+	// Connection lifecycle, guarded by mu.
+	connecting        bool      // a connectPLC call is in flight
+	connGen           uint64    // bumped by Disconnect/RemovePLC to cancel in-flight connects
+	removed           bool      // PLC has been removed from the manager
+	reconnectFailures int       // consecutive failed connect attempts
+	nextReconnect     time.Time // automatic reconnects wait until this time
 }
 
 // GetStatus returns the current connection status thread-safely.
@@ -586,23 +593,13 @@ func (w *PLCWorker) poll() {
 	hasConnection := drv != nil && drv.IsConnected()
 
 	if status != StatusConnected || !hasConnection {
-		// Check if auto-connect is enabled and we should attempt reconnection
-		plc.mu.RLock()
-		autoConnect := plc.Config.Enabled
-		plc.mu.RUnlock()
-
-		needsReconnect := autoConnect && (status == StatusDisconnected || status == StatusError)
-
-		if needsReconnect || (drv != nil && !drv.IsConnected()) {
-			plc.mu.Lock()
-			plc.Status = StatusDisconnected
-			if plc.Driver != nil {
-				plc.Driver.Close()
-				plc.Driver = nil
-			}
-			plc.mu.Unlock()
-			w.manager.markStatusDirty()
-			go w.manager.scheduleReconnect(plcName)
+		// Drop a dead driver, or one left behind by a read error, then let the
+		// reconnect scheduler decide whether it's time for another attempt.
+		if drv != nil && (status == StatusError || !drv.IsConnected()) {
+			w.manager.dropDriver(plc, drv, true)
+		}
+		if status != StatusConnecting {
+			w.manager.requestReconnect(plc)
 		}
 		w.statsMu.Lock()
 		w.tagsPolled = 0
@@ -613,9 +610,20 @@ func (w *PLCWorker) poll() {
 	}
 
 	if len(tagsToRead) == 0 {
-		// No tags to poll, but send keepalive to maintain connection
-		if drv != nil {
-			_ = drv.Keepalive()
+		// No tags to poll, but send keepalive to maintain connection. A
+		// keepalive that isn't a connection failure counts as a successful poll
+		// for the watchdog's staleness check.
+		if err := drv.Keepalive(); err != nil && (!drv.IsConnected() || drv.IsConnectionError(err)) {
+			plc.mu.Lock()
+			plc.LastError = err
+			plc.mu.Unlock()
+			logging.DebugLog("plcman", "POLL %s: keepalive failed: %v", plcName, err)
+			w.manager.log("[yellow]PLC %s connection lost, scheduling reconnect[-]", plcName)
+			w.manager.dropDriver(plc, drv, true)
+		} else {
+			plc.mu.Lock()
+			plc.LastPoll = time.Now()
+			plc.mu.Unlock()
 		}
 		w.statsMu.Lock()
 		w.tagsPolled = 0
@@ -655,27 +663,14 @@ func (w *PLCWorker) poll() {
 	}
 
 	if err != nil {
+		connectionLost := !drv.IsConnected() || drv.IsConnectionError(err)
+
 		plc.mu.Lock()
 		plc.LastError = err
-		autoConnect := plc.Config.Enabled
-
-		// Check if driver detected disconnection
-		clientDisconnected := drv != nil && !drv.IsConnected()
-
-		// Set status based on whether driver detected disconnection
-		if clientDisconnected {
-			plc.Status = StatusDisconnected
-			if plc.Driver != nil {
-				plc.Driver.Close()
-				plc.Driver = nil
-			}
-			logging.DebugLog("plcman", "POLL %s: read error, driver disconnected: %v", plcName, err)
-		} else {
+		if !connectionLost && plc.Driver == drv {
+			// The next poll drops this driver and reconnects.
 			plc.Status = StatusError
-			logging.DebugLog("plcman", "POLL %s: read error (driver still connected): %v", plcName, err)
 		}
-
-		plcNameForLog := plc.Config.Name
 		plc.mu.Unlock()
 
 		w.statsMu.Lock()
@@ -684,17 +679,14 @@ func (w *PLCWorker) poll() {
 		w.lastError = err
 		w.statsMu.Unlock()
 
-		w.manager.markStatusDirty()
-
-		// Schedule reconnection if auto-connect is enabled and connection error detected
-		shouldReconnect := autoConnect && (clientDisconnected || drv.IsConnectionError(err))
-
-		if shouldReconnect {
-			logging.DebugLog("plcman", "POLL %s: scheduling reconnect after error", plcNameForLog)
-			w.manager.log("[yellow]PLC %s connection lost, scheduling reconnect[-]", plcNameForLog)
-			go w.manager.scheduleReconnect(plcNameForLog)
+		if connectionLost {
+			logging.DebugLog("plcman", "POLL %s: read error, connection lost: %v", plcName, err)
+			w.manager.log("[yellow]PLC %s connection lost, scheduling reconnect[-]", plcName)
+			w.manager.dropDriver(plc, drv, true)
+		} else {
+			logging.DebugLog("plcman", "POLL %s: read error (driver still connected): %v", plcName, err)
+			w.manager.markStatusDirty()
 		}
-
 		return
 	}
 
@@ -1081,10 +1073,6 @@ type Manager struct {
 	// Aggregated stats
 	lastPollStats PollStats
 	statsMu       sync.RWMutex
-
-	// Track in-progress reconnections to prevent duplicates
-	reconnecting   map[string]bool
-	reconnectingMu sync.Mutex
 }
 
 // NewManager creates a new PLC manager.
@@ -1098,7 +1086,6 @@ func NewManager(pollRate time.Duration) *Manager {
 		pollRate:             pollRate,
 		batchInterval:        100 * time.Millisecond, // Batch UI updates every 100ms
 		changeChan:           make(chan []ValueChange, 100),
-		reconnecting:         make(map[string]bool),
 		changeListeners:      make(map[ListenerID]func()),
 		valueChangeListeners: make(map[ListenerID]func([]ValueChange)),
 	}
@@ -1283,17 +1270,68 @@ func (m *Manager) RemovePLC(name string) error {
 		worker.Stop()
 	}
 
-	if exists && plc.Driver != nil {
-		plc.Driver.Close()
+	if exists {
+		plc.mu.Lock()
+		plc.removed = true
+		plc.connGen++ // an in-flight connect closes its driver instead of installing it
+		drv := plc.Driver
+		plc.Driver = nil
+		plc.Status = StatusDisconnected
+		plc.mu.Unlock()
+		if drv != nil {
+			drv.Close()
+		}
 	}
 
 	m.markStatusDirty()
 	return nil
 }
 
+// createDriver builds a driver for a PLC config; replaced in tests.
+var createDriver = driver.Create
+
+// errConnectInProgress is returned by connectPLC when another connect for the
+// same PLC is already running.
+var errConnectInProgress = fmt.Errorf("connection already in progress")
+
+// errConnectCancelled is returned by connectPLC when the PLC was disconnected
+// or removed while the connection was being established.
+var errConnectCancelled = fmt.Errorf("connection cancelled")
+
+// Reconnect backoff: the first automatic attempt after a connection loss waits
+// reconnectDelay; consecutive connect failures double the wait up to
+// maxReconnectDelay.
+const (
+	reconnectDelay    = 2 * time.Second
+	maxReconnectDelay = 60 * time.Second
+)
+
+func reconnectBackoff(failures int) time.Duration {
+	d := reconnectDelay
+	for i := 1; i < failures && d < maxReconnectDelay; i++ {
+		d *= 2
+	}
+	if d > maxReconnectDelay {
+		d = maxReconnectDelay
+	}
+	return d
+}
+
 // connectPLC establishes a connection to a PLC using the unified driver interface.
+// Only one connect runs per PLC at a time; a successful connect replaces and
+// closes any previous driver.
 func (m *Manager) connectPLC(plc *ManagedPLC) error {
 	plc.mu.Lock()
+	if plc.connecting {
+		plc.mu.Unlock()
+		return errConnectInProgress
+	}
+	if plc.removed {
+		plc.mu.Unlock()
+		return errConnectCancelled
+	}
+	plc.connecting = true
+	gen := plc.connGen
 	plc.Status = StatusConnecting
 	plc.LastError = nil
 	cfg := plc.Config
@@ -1302,18 +1340,33 @@ func (m *Manager) connectPLC(plc *ManagedPLC) error {
 	plc.mu.Unlock()
 	m.markStatusDirty()
 
+	defer func() {
+		plc.mu.Lock()
+		plc.connecting = false
+		plc.mu.Unlock()
+	}()
+
+	// fail records a failed attempt unless the connect was cancelled meanwhile.
+	fail := func(err error) {
+		plc.mu.Lock()
+		if plc.connGen == gen {
+			plc.Status = StatusError
+			plc.LastError = err
+			plc.reconnectFailures++
+			plc.nextReconnect = time.Now().Add(reconnectBackoff(plc.reconnectFailures))
+		}
+		plc.mu.Unlock()
+		m.markStatusDirty()
+	}
+
 	logging.DebugLog("plcman", "CONNECT %s: starting connection (family=%s address=%s)",
 		plcName, family, cfg.Address)
 
 	// Create driver from config
-	drv, err := driver.Create(cfg)
+	drv, err := createDriver(cfg)
 	if err != nil {
 		logging.DebugLog("plcman", "CONNECT %s: driver creation failed: %v", plcName, err)
-		plc.mu.Lock()
-		plc.Status = StatusError
-		plc.LastError = err
-		plc.mu.Unlock()
-		m.markStatusDirty()
+		fail(err)
 		return err
 	}
 
@@ -1324,15 +1377,9 @@ func (m *Manager) connectPLC(plc *ManagedPLC) error {
 		// Connect may fail after allocating transport resources. Always close the
 		// unsuccessful driver before the watchdog tries again.
 		_ = drv.Close()
-		plc.mu.Lock()
-		plc.Status = StatusError
-		plc.LastError = err
 		logging.DebugLog("plcman", "CONNECT %s: FAILED: %v", plcName, err)
-		name := plc.Config.Name
-		lastErr := plc.LastError
-		plc.mu.Unlock()
-		m.markStatusDirty()
-		m.log("[red]PLC %s connection failed:[-] %v", name, lastErr)
+		fail(err)
+		m.log("[red]PLC %s connection failed:[-] %v", plcName, err)
 		return err
 	}
 
@@ -1386,17 +1433,31 @@ func (m *Manager) connectPLC(plc *ManagedPLC) error {
 
 	// Update PLC state
 	plc.mu.Lock()
+	if plc.connGen != gen || plc.removed {
+		// Disconnected or removed while connecting: don't install the driver.
+		plc.mu.Unlock()
+		logging.DebugLog("plcman", "CONNECT %s: cancelled, closing new connection", plcName)
+		drv.Close()
+		return errConnectCancelled
+	}
+	oldDrv := plc.Driver
 	plc.Driver = drv
 	plc.DeviceInfo = deviceInfo
 	plc.Programs = programs
 	plc.Tags = tags
 	plc.Status = StatusConnected
+	plc.reconnectFailures = 0
+	plc.nextReconnect = time.Time{}
 	// Seed LastPoll so the watchdog's staleness check grants a grace period
 	// before the first successful poll; staleness then means "no good read
 	// since we connected".
 	plc.LastPoll = time.Now()
 	name := plc.Config.Name
 	plc.mu.Unlock()
+
+	if oldDrv != nil && oldDrv != drv {
+		oldDrv.Close()
+	}
 
 	// Build manual tags from config (no-op when config.Tags is empty)
 	plc.BuildManualTags()
@@ -1418,6 +1479,12 @@ func (m *Manager) Connect(name string) error {
 		return fmt.Errorf("PLC not found: %s", name)
 	}
 
+	// A manual connect skips any pending reconnect backoff.
+	plc.mu.Lock()
+	plc.reconnectFailures = 0
+	plc.nextReconnect = time.Time{}
+	plc.mu.Unlock()
+
 	// Run connection in a separate goroutine to not block UI
 	go m.connectPLC(plc)
 	return nil
@@ -1437,14 +1504,16 @@ func (m *Manager) Disconnect(name string) error {
 	logging.DebugLog("plcman", "DISCONNECT %s: closing connection", name)
 
 	plc.mu.Lock()
-	if plc.Driver != nil {
-		plc.Driver.Close()
-		plc.Driver = nil
-	}
+	plc.connGen++ // an in-flight connect closes its driver instead of installing it
+	drv := plc.Driver
+	plc.Driver = nil
 	plc.Status = StatusDisconnected
 	plc.LastError = nil
 	plc.DeviceInfo = nil
 	plc.mu.Unlock()
+	if drv != nil {
+		drv.Close()
+	}
 	m.markStatusDirty()
 
 	logging.DebugLog("plcman", "DISCONNECT %s: connection closed", name)
@@ -1479,6 +1548,7 @@ func (m *Manager) Start() {
 		return // Already running
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
+	ctx := m.ctx
 
 	logging.DebugLog("plcman", "START: initializing manager with %d PLCs", len(m.plcs))
 
@@ -1494,15 +1564,15 @@ func (m *Manager) Start() {
 
 	// Start the batched update loop
 	m.wg.Add(1)
-	go m.batchedUpdateLoop()
+	go m.batchedUpdateLoop(ctx)
 
 	// Start the stats aggregator
 	m.wg.Add(1)
-	go m.statsAggregatorLoop()
+	go m.statsAggregatorLoop(ctx)
 
 	// Start the reconnection watchdog
 	m.wg.Add(1)
-	go m.watchdogLoop()
+	go m.watchdogLoop(ctx)
 
 	logging.DebugLog("plcman", "START: manager started successfully")
 }
@@ -1564,7 +1634,7 @@ func (m *Manager) Stop() {
 }
 
 // batchedUpdateLoop aggregates changes and triggers UI updates at a controlled rate.
-func (m *Manager) batchedUpdateLoop() {
+func (m *Manager) batchedUpdateLoop(ctx context.Context) {
 	defer m.wg.Done()
 
 	ticker := time.NewTicker(m.batchInterval)
@@ -1574,7 +1644,7 @@ func (m *Manager) batchedUpdateLoop() {
 
 	for {
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			// Flush any remaining changes
 			if len(pendingChanges) > 0 {
 				m.flushValueChanges(pendingChanges)
@@ -1654,7 +1724,7 @@ func (m *Manager) flushValueChanges(changes []ValueChange) {
 }
 
 // statsAggregatorLoop periodically aggregates stats from all workers.
-func (m *Manager) statsAggregatorLoop() {
+func (m *Manager) statsAggregatorLoop(ctx context.Context) {
 	defer m.wg.Done()
 
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -1662,7 +1732,7 @@ func (m *Manager) statsAggregatorLoop() {
 
 	for {
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			m.aggregateStats()
@@ -1703,7 +1773,7 @@ func (m *Manager) aggregateStats() {
 
 // watchdogLoop periodically checks for disconnected PLCs and attempts reconnection.
 // Runs every 1 minute for PLCs that have auto-connect enabled.
-func (m *Manager) watchdogLoop() {
+func (m *Manager) watchdogLoop(ctx context.Context) {
 	defer m.wg.Done()
 
 	ticker := time.NewTicker(1 * time.Minute)
@@ -1711,7 +1781,7 @@ func (m *Manager) watchdogLoop() {
 
 	for {
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			m.checkReconnections()
@@ -1719,7 +1789,9 @@ func (m *Manager) watchdogLoop() {
 	}
 }
 
-// checkReconnections attempts to reconnect PLCs that are disconnected and have auto-connect enabled.
+// checkReconnections attempts to reconnect PLCs that are disconnected and have
+// auto-connect enabled, and forces a reconnect for PLCs that report connected
+// but have had no successful poll within the staleness threshold.
 func (m *Manager) checkReconnections() {
 	m.mu.RLock()
 	plcs := make([]*ManagedPLC, 0, len(m.plcs))
@@ -1737,6 +1809,7 @@ func (m *Manager) checkReconnections() {
 		name := plc.Config.Name
 		lastPoll := plc.LastPoll
 		cfg := plc.Config
+		drv := plc.Driver
 		plc.mu.RUnlock()
 
 		// Only attempt reconnection if auto-connect is enabled.
@@ -1761,86 +1834,51 @@ func (m *Manager) checkReconnections() {
 			logging.DebugLog("plcman", "WATCHDOG %s: connection stale (no successful poll for %v > %v), forcing reconnect",
 				name, time.Since(lastPoll).Round(time.Second), threshold)
 			m.log("[yellow]PLC %s connection stale, forcing reconnect[-]", name)
-			plc.mu.Lock()
-			plc.Status = StatusDisconnected
-			if plc.Driver != nil {
-				plc.Driver.Close()
-				plc.Driver = nil
-			}
-			plc.mu.Unlock()
-			m.markStatusDirty()
+			m.dropDriver(plc, drv, false)
 		}
 
-		// Check if reconnection is already in progress for this PLC
-		m.reconnectingMu.Lock()
-		if m.reconnecting[name] {
-			m.reconnectingMu.Unlock()
-			logging.DebugLog("plcman", "WATCHDOG %s: skipped - reconnection already in progress", name)
-			continue // Skip - reconnection already in progress
-		}
-		m.reconnecting[name] = true
-		m.reconnectingMu.Unlock()
-
-		logging.DebugLog("plcman", "WATCHDOG %s: scheduling reconnection (status=%s)", name, status)
-
-		// Attempt reconnection in a separate goroutine to not block the watchdog
-		go func(p *ManagedPLC, n string) {
-			defer func() {
-				m.reconnectingMu.Lock()
-				delete(m.reconnecting, n)
-				m.reconnectingMu.Unlock()
-			}()
-
-			m.connectPLC(p)
-		}(plc, name)
+		m.requestReconnect(plc)
 	}
 }
 
-// scheduleReconnect schedules a reconnection attempt for a PLC after a short delay.
-// This is called when a connection error is detected during polling.
-func (m *Manager) scheduleReconnect(name string) {
-	logging.DebugLog("plcman", "RECONNECT %s: scheduled, waiting 2s before attempt", name)
-	// Wait a short time before attempting reconnection to avoid rapid retries
-	time.Sleep(2 * time.Second)
-
-	m.mu.RLock()
-	plc, exists := m.plcs[name]
-	m.mu.RUnlock()
-
-	if !exists {
-		logging.DebugLog("plcman", "RECONNECT %s: cancelled - PLC no longer exists", name)
+// dropDriver detaches drv from plc (if it is still the current driver), marks
+// the PLC disconnected and closes the driver outside the lock. With
+// connectionLost set, the first automatic reconnect is delayed by
+// reconnectDelay to avoid hammering a PLC that just went away.
+func (m *Manager) dropDriver(plc *ManagedPLC, drv driver.Driver, connectionLost bool) {
+	plc.mu.Lock()
+	if drv == nil || plc.Driver != drv {
+		// Already replaced or dropped by someone else.
+		plc.mu.Unlock()
 		return
 	}
+	plc.Driver = nil
+	plc.Status = StatusDisconnected
+	if connectionLost {
+		plc.reconnectFailures = 0
+		plc.nextReconnect = time.Now().Add(reconnectDelay)
+	}
+	plc.mu.Unlock()
 
+	drv.Close()
+	m.markStatusDirty()
+}
+
+// requestReconnect starts a background connect for an enabled PLC unless one is
+// already running or the reconnect backoff hasn't elapsed. It is cheap to call
+// on every poll tick.
+func (m *Manager) requestReconnect(plc *ManagedPLC) {
 	plc.mu.RLock()
-	status := plc.Status
-	enabled := plc.Config.Enabled
+	skip := plc.connecting || plc.removed || !plc.Config.Enabled ||
+		plc.Status == StatusConnected || time.Now().Before(plc.nextReconnect)
+	name := plc.Config.Name
 	plc.mu.RUnlock()
-
-	// Only reconnect if still disconnected/error and enabled
-	if !enabled || status == StatusConnected || status == StatusConnecting {
-		logging.DebugLog("plcman", "RECONNECT %s: skipped - enabled=%v status=%s", name, enabled, status)
+	if skip {
 		return
 	}
-
-	// Check if reconnection is already in progress
-	m.reconnectingMu.Lock()
-	if m.reconnecting[name] {
-		m.reconnectingMu.Unlock()
-		logging.DebugLog("plcman", "RECONNECT %s: skipped - already in progress", name)
-		return
-	}
-	m.reconnecting[name] = true
-	m.reconnectingMu.Unlock()
-
-	defer func() {
-		m.reconnectingMu.Lock()
-		delete(m.reconnecting, name)
-		m.reconnectingMu.Unlock()
-	}()
 
 	logging.DebugLog("plcman", "RECONNECT %s: attempting reconnection", name)
-	m.connectPLC(plc)
+	go m.connectPLC(plc)
 }
 
 // ReadTag reads a single tag from a connected PLC.
@@ -1876,7 +1914,7 @@ func (m *Manager) ReadTag(plcName, tagName string) (*TagValue, error) {
 	values, err := drv.Read(requests)
 	if err != nil {
 		if drv.IsConnectionError(err) {
-			m.handleConnectionError(plcName, plc, err)
+			m.handleConnectionError(plcName, plc, drv, err)
 		}
 		return nil, err
 	}
@@ -1917,7 +1955,7 @@ func (m *Manager) ReadTagWithCount(plcName, tagName string, count uint16) (*TagV
 				value, err := client.ReadWithCount(tagName, count)
 				if err != nil {
 					if drv.IsConnectionError(err) {
-						m.handleConnectionError(plcName, plc, err)
+						m.handleConnectionError(plcName, plc, drv, err)
 					}
 					return nil, err
 				}
@@ -1930,26 +1968,18 @@ func (m *Manager) ReadTagWithCount(plcName, tagName string, count uint16) (*TagV
 	return m.ReadTag(plcName, tagName)
 }
 
-// handleConnectionError marks a PLC as disconnected and schedules reconnection.
-func (m *Manager) handleConnectionError(plcName string, plc *ManagedPLC, err error) {
-	plc.mu.Lock()
-	wasConnected := plc.Status == StatusConnected
-	plc.Status = StatusDisconnected
-	autoConnect := plc.Config.Enabled
-	plc.mu.Unlock()
+// handleConnectionError drops the driver that reported a connection error;
+// the poll loop then reconnects (with backoff) if auto-connect is enabled.
+func (m *Manager) handleConnectionError(plcName string, plc *ManagedPLC, drv driver.Driver, err error) {
+	plc.mu.RLock()
+	wasCurrent := plc.Driver == drv
+	plc.mu.RUnlock()
 
-	logging.DebugLog("plcman", "ERROR %s: connection error (wasConnected=%v autoConnect=%v): %v",
-		plcName, wasConnected, autoConnect, err)
+	logging.DebugLog("plcman", "ERROR %s: connection error (current driver=%v): %v", plcName, wasCurrent, err)
 
-	if wasConnected {
+	if wasCurrent {
 		m.log("[yellow]PLC %s connection error: %v[-]", plcName, err)
-		m.markStatusDirty()
-
-		// Schedule reconnection if auto-connect is enabled
-		if autoConnect {
-			logging.DebugLog("plcman", "ERROR %s: scheduling reconnection", plcName)
-			go m.scheduleReconnect(plcName)
-		}
+		m.dropDriver(plc, drv, true)
 	}
 }
 
@@ -1972,13 +2002,19 @@ func (m *Manager) WriteTag(plcName, tagName string, value interface{}) error {
 		return fmt.Errorf("PLC not connected: %s", plcName)
 	}
 
-	return drv.Write(tagName, value)
+	// Writes are never retried: after a connection error the outcome is
+	// unknown, so the error goes back to the caller.
+	err := drv.Write(tagName, value)
+	if err != nil && drv.IsConnectionError(err) {
+		m.handleConnectionError(plcName, plc, drv, err)
+	}
+	return err
 }
 
 // LoadFromConfig adds all PLCs from configuration.
 func (m *Manager) LoadFromConfig(cfg *config.Config) {
 	for i := range cfg.PLCs {
-		m.AddPLC(&cfg.PLCs[i])
+		m.AddPLC(cfg.PLCs[i])
 	}
 }
 

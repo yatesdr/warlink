@@ -83,13 +83,13 @@ func (e *Engine) CreatePLC(req PLCCreateRequest) error {
 	}
 
 	e.cfg.Lock()
-	e.cfg.PLCs = append(e.cfg.PLCs, plcCfg)
+	e.cfg.PLCs = append(e.cfg.PLCs, &plcCfg)
 	if err := e.saveConfig(); err != nil {
 		return fmt.Errorf("%w: %v", ErrSaveFailed, err)
 	}
 
 	// Add to running manager
-	if err := e.plcMan.AddPLC(&e.cfg.PLCs[len(e.cfg.PLCs)-1]); err != nil {
+	if err := e.plcMan.AddPLC(&plcCfg); err != nil {
 		return fmt.Errorf("PLC created but failed to add to manager: %w", err)
 	}
 
@@ -160,7 +160,7 @@ func (e *Engine) ReconnectPLC(name string) error {
 func (e *Engine) DeletePLC(name string) error {
 	e.cfg.Lock()
 	found := false
-	newPLCs := make([]config.PLCConfig, 0, len(e.cfg.PLCs))
+	newPLCs := make([]*config.PLCConfig, 0, len(e.cfg.PLCs))
 	for _, plc := range e.cfg.PLCs {
 		if plc.Name == name {
 			found = true

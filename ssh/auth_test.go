@@ -2,6 +2,7 @@ package ssh
 
 import (
 	"crypto/ed25519"
+	"encoding/binary"
 	"crypto/rand"
 	"os"
 	"path/filepath"
@@ -329,4 +330,25 @@ func TestPublicKeyCallback(t *testing.T) {
 			t.Error("expected error for unauthorized key")
 		}
 	})
+}
+
+func TestParsePtyRequestRejectsOverflowingTermLength(t *testing.T) {
+	payload := make([]byte, 19)
+	binary.BigEndian.PutUint32(payload[0:4], 0xFFFFFFFF) // 4+len+16 wraps to 19 in uint32
+	if _, err := parsePtyRequest(payload); err == nil {
+		t.Fatal("expected error for oversized term length")
+	}
+}
+
+func TestTerminalDimensionsAreClamped(t *testing.T) {
+	payload := make([]byte, 8)
+	binary.BigEndian.PutUint32(payload[0:4], 0xFFFFFFFF)
+	binary.BigEndian.PutUint32(payload[4:8], 50)
+	win, err := parseWindowChange(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if win.Width != maxTerminalDimension || win.Height != 50 {
+		t.Fatalf("got %dx%d", win.Width, win.Height)
+	}
 }

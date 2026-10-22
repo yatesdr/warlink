@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
@@ -54,6 +55,9 @@ type Publisher struct {
 	writeValidator WriteValidator
 	tagTypeLookup  TagTypeLookup
 	plcNames       []string // PLCs to subscribe for writes
+
+	// Called after paho re-establishes a dropped connection
+	onReconnect func()
 
 	// Worker pool for bounded write goroutines
 	writeQueue chan writeJob
@@ -175,6 +179,29 @@ func (p *Publisher) Start() error {
 	opts.SetConnectRetryInterval(5 * time.Second)
 	opts.SetKeepAlive(30 * time.Second)
 
+	// The session is not persistent (clean session), so after paho
+	// auto-reconnects, the broker has forgotten our write-topic subscriptions
+	// and may have lost retained values. Restore both. The first connect is
+	// handled by Start itself.
+	var connects atomic.Int32
+	opts.SetOnConnectHandler(func(c pahomqtt.Client) {
+		if connects.Add(1) == 1 {
+			return
+		}
+		p.mu.RLock()
+		current := p.running && p.client == c
+		onReconnect := p.onReconnect
+		p.mu.RUnlock()
+		if !current {
+			return
+		}
+		logMQTT("Reconnected to MQTT broker %s:%d, restoring subscriptions", p.config.Broker, p.config.Port)
+		p.subscribeWriteTopics()
+		if onReconnect != nil {
+			onReconnect()
+		}
+	})
+
 	// Create client and connect WITHOUT holding the lock
 	client := pahomqtt.NewClient(opts)
 	logMQTT("Attempting to connect to MQTT broker %s:%d", p.config.Broker, p.config.Port)
@@ -182,10 +209,14 @@ func (p *Publisher) Start() error {
 	token := client.Connect()
 	if !token.WaitTimeout(5 * time.Second) {
 		logMQTT("MQTT connection timeout")
+		// With ConnectRetry set, paho keeps retrying in the background after
+		// the timeout; stop it so it can't later connect as an orphan client.
+		client.Disconnect(0)
 		return fmt.Errorf("connection timeout")
 	}
 	if token.Error() != nil {
 		logMQTT("MQTT connection error: %v", token.Error())
+		client.Disconnect(0)
 		return token.Error()
 	}
 
@@ -487,6 +518,14 @@ func (p *Publisher) SetWriteHandler(handler WriteHandler) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.writeHandler = handler
+}
+
+// SetOnReconnect sets a callback invoked after the client re-establishes a
+// dropped broker connection (not on the initial connect).
+func (p *Publisher) SetOnReconnect(fn func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onReconnect = fn
 }
 
 // SetWriteValidator sets the callback for validating write requests.
@@ -954,6 +993,7 @@ type Manager struct {
 	writeValidator WriteValidator
 	tagTypeLookup  TagTypeLookup
 	plcNames       []string
+	onReconnect    func()
 }
 
 // NewManager creates a new MQTT manager.
@@ -971,7 +1011,10 @@ func (m *Manager) Add(pub *Publisher) {
 	validator := m.writeValidator
 	typeLookup := m.tagTypeLookup
 	plcNames := m.plcNames
+	onReconnect := m.onReconnect
 	m.mu.Unlock()
+
+	pub.SetOnReconnect(onReconnect)
 
 	// Apply current settings to new publisher
 	if handler != nil {
@@ -1130,10 +1173,25 @@ func (m *Manager) AnyRunning() bool {
 }
 
 // LoadFromConfig creates publishers from configuration.
-func (m *Manager) LoadFromConfig(cfgs []config.MQTTConfig, ns string) {
+func (m *Manager) LoadFromConfig(cfgs []*config.MQTTConfig, ns string) {
 	for i := range cfgs {
-		pub := NewPublisher(&cfgs[i], ns)
+		pub := NewPublisher(cfgs[i], ns)
 		m.Add(pub)
+	}
+}
+
+// SetOnReconnect sets the reconnect callback for all publishers.
+func (m *Manager) SetOnReconnect(fn func()) {
+	m.mu.Lock()
+	m.onReconnect = fn
+	pubs := make([]*Publisher, 0, len(m.publishers))
+	for _, pub := range m.publishers {
+		pubs = append(pubs, pub)
+	}
+	m.mu.Unlock()
+
+	for _, pub := range pubs {
+		pub.SetOnReconnect(fn)
 	}
 }
 

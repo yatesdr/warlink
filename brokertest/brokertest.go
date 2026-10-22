@@ -99,7 +99,7 @@ func (r *Runner) Run() []TestResult {
 
 	// Test MQTT brokers
 	for i := range r.cfg.MQTT {
-		mqttCfg := &r.cfg.MQTT[i]
+		mqttCfg := r.cfg.MQTT[i]
 		if mqttCfg.Enabled {
 			result := r.testMQTT(mqttCfg)
 			r.results = append(r.results, result)
@@ -108,7 +108,7 @@ func (r *Runner) Run() []TestResult {
 
 	// Test Valkey/Redis servers
 	for i := range r.cfg.Valkey {
-		valkeyCfg := &r.cfg.Valkey[i]
+		valkeyCfg := r.cfg.Valkey[i]
 		if valkeyCfg.Enabled {
 			result := r.testValkey(valkeyCfg)
 			r.results = append(r.results, result)

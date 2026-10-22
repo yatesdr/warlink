@@ -225,7 +225,7 @@ func TestManager_OnTagChanges(t *testing.T) {
 	t.Run("change triggers pack", func(t *testing.T) {
 		cfg := &config.Config{
 			Namespace: "test",
-			TagPacks: []config.TagPackConfig{
+			TagPacks: []*config.TagPackConfig{
 				{
 					Name:    "pack1",
 					Enabled: true,
@@ -276,7 +276,7 @@ func TestManager_OnTagChanges(t *testing.T) {
 	t.Run("ignored member does not trigger pack", func(t *testing.T) {
 		cfg := &config.Config{
 			Namespace: "test",
-			TagPacks: []config.TagPackConfig{
+			TagPacks: []*config.TagPackConfig{
 				{
 					Name:    "pack1",
 					Enabled: true,
@@ -324,7 +324,7 @@ func TestManager_OnTagChanges(t *testing.T) {
 	t.Run("disabled pack does not trigger", func(t *testing.T) {
 		cfg := &config.Config{
 			Namespace: "test",
-			TagPacks: []config.TagPackConfig{
+			TagPacks: []*config.TagPackConfig{
 				{
 					Name:    "pack1",
 					Enabled: false, // Disabled
@@ -368,7 +368,7 @@ func TestManager_Debounce(t *testing.T) {
 	t.Run("multiple changes within debounce window", func(t *testing.T) {
 		cfg := &config.Config{
 			Namespace: "test",
-			TagPacks: []config.TagPackConfig{
+			TagPacks: []*config.TagPackConfig{
 				{
 					Name:    "pack1",
 					Enabled: true,
@@ -423,7 +423,7 @@ func TestManager_Debounce(t *testing.T) {
 func TestManager_PublishPackImmediate(t *testing.T) {
 	cfg := &config.Config{
 		Namespace: "test",
-		TagPacks: []config.TagPackConfig{
+		TagPacks: []*config.TagPackConfig{
 			{
 				Name:    "pack1",
 				Enabled: true,
@@ -478,7 +478,7 @@ func TestManager_PublishPackImmediate(t *testing.T) {
 func TestManager_GetPackValue(t *testing.T) {
 	cfg := &config.Config{
 		Namespace: "test",
-		TagPacks: []config.TagPackConfig{
+		TagPacks: []*config.TagPackConfig{
 			{
 				Name:    "pack1",
 				Enabled: true,
@@ -526,7 +526,7 @@ func TestManager_GetPackValue(t *testing.T) {
 func TestManager_GetPackValue_WithAlias(t *testing.T) {
 	cfg := &config.Config{
 		Namespace: "test",
-		TagPacks: []config.TagPackConfig{
+		TagPacks: []*config.TagPackConfig{
 			{
 				Name:    "pack1",
 				Enabled: true,
@@ -572,7 +572,7 @@ func TestManager_GetPackValue_WithAlias(t *testing.T) {
 func TestManager_ListPacks(t *testing.T) {
 	cfg := &config.Config{
 		Namespace: "test",
-		TagPacks: []config.TagPackConfig{
+		TagPacks: []*config.TagPackConfig{
 			{Name: "pack1", Enabled: true, Members: []config.TagPackMember{{PLC: "plc1", Tag: "tag1"}}},
 			{Name: "pack2", Enabled: false, Members: []config.TagPackMember{{PLC: "plc1", Tag: "tag2"}}},
 			{Name: "pack3", Enabled: true, Members: []config.TagPackMember{{PLC: "plc1", Tag: "tag3"}, {PLC: "plc1", Tag: "tag4"}}},
@@ -607,7 +607,7 @@ func TestManager_ListPacks(t *testing.T) {
 func TestManager_Reload(t *testing.T) {
 	cfg := &config.Config{
 		Namespace: "test",
-		TagPacks: []config.TagPackConfig{
+		TagPacks: []*config.TagPackConfig{
 			{Name: "pack1", Enabled: true, Members: []config.TagPackMember{{PLC: "plc1", Tag: "tag1"}}},
 		},
 	}
@@ -622,7 +622,7 @@ func TestManager_Reload(t *testing.T) {
 	}
 
 	// Modify config
-	cfg.TagPacks = []config.TagPackConfig{
+	cfg.TagPacks = []*config.TagPackConfig{
 		{Name: "pack1", Enabled: true, Members: []config.TagPackMember{{PLC: "plc1", Tag: "tag1"}}},
 		{Name: "pack2", Enabled: true, Members: []config.TagPackMember{{PLC: "plc1", Tag: "tag2"}}},
 	}
