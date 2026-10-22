@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,28 @@ const (
 	FamilyPLC5      = driver.FamilyPLC5
 	FamilyMicroLogix = driver.FamilyMicroLogix
 )
+
+// IsPCCC reports whether the PLC uses data table addresses.
+func IsPCCC(cfg *PLCConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	switch cfg.GetFamily() {
+	case FamilySLC500, FamilyMicroLogix, FamilyPLC5:
+		return true
+	}
+	return false
+}
+
+// ManualTagsAllowed permits address entry alongside PCCC discovery.
+func ManualTagsAllowed(cfg *PLCConfig) bool {
+	return !cfg.SupportsDiscovery() || IsPCCC(cfg)
+}
+
+// IsPCCCFile identifies a discovered file row rather than an element address.
+func IsPCCCFile(cfg *PLCConfig, name string) bool {
+	return IsPCCC(cfg) && !strings.Contains(name, ":")
+}
 
 // Config holds the complete application configuration.
 type Config struct {

@@ -64,6 +64,7 @@ type ManagedPLC struct {
 	ManualTagGen    uint64               // Incremented when ManualTags are rebuilt
 	Values          map[string]*TagValue // Tag values from last poll
 	Status          ConnectionStatus
+	DiscoveryError  error
 	LastError       error
 	LastPoll        time.Time
 	valuesUpdatedAt time.Time
@@ -100,9 +101,16 @@ func (m *ManagedPLC) IsTagWritable(tagName string) bool {
 }
 
 // AllowManualTags returns whether manual tag addition should be offered.
-// True when discovery is disabled for this PLC (either by family default or explicit config).
+// PCCC address entry is also available when discovery is enabled.
 func (m *ManagedPLC) AllowManualTags() bool {
-	return !m.Config.SupportsDiscovery()
+	return config.ManualTagsAllowed(m.Config)
+}
+
+// GetDiscoveryError returns the last non-transport discovery failure.
+func (m *ManagedPLC) GetDiscoveryError() error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.DiscoveryError
 }
 
 // GetManualTagGen returns the manual tag generation counter.
@@ -1399,6 +1407,7 @@ func (m *Manager) connectPLC(plc *ManagedPLC) error {
 	plc.mu.RUnlock()
 
 	var programs []string
+	var discoveryErr error
 	var tags []driver.TagInfo
 
 	// Only discover programs and tags when discovery is enabled in config
@@ -1417,6 +1426,16 @@ func (m *Manager) connectPLC(plc *ManagedPLC) error {
 			tags, err = drv.AllTags()
 			if err != nil {
 				m.log("[yellow]PLC %s tag discovery failed: %v[-]", plcName, err)
+				if config.IsPCCC(cfg) {
+					if !drv.IsConnected() || drv.IsConnectionError(err) {
+						fail(err)
+						_ = drv.Close()
+						return err
+					}
+					discoveryErr = err
+					tags = nil
+					programs = nil
+				}
 			}
 			logging.DebugLog("plcman", "CONNECT %s: discovered %d programs, %d tags",
 				plcName, len(programs), len(tags))
@@ -1445,6 +1464,9 @@ func (m *Manager) connectPLC(plc *ManagedPLC) error {
 	plc.DeviceInfo = deviceInfo
 	plc.Programs = programs
 	plc.Tags = tags
+	if config.IsPCCC(cfg) {
+		plc.DiscoveryError = discoveryErr
+	}
 	plc.Status = StatusConnected
 	plc.reconnectFailures = 0
 	plc.nextReconnect = time.Time{}
@@ -1510,6 +1532,11 @@ func (m *Manager) Disconnect(name string) error {
 	plc.Status = StatusDisconnected
 	plc.LastError = nil
 	plc.DeviceInfo = nil
+	if config.IsPCCC(plc.Config) {
+		plc.Tags = nil
+		plc.Programs = nil
+		plc.DiscoveryError = nil
+	}
 	plc.mu.Unlock()
 	if drv != nil {
 		drv.Close()

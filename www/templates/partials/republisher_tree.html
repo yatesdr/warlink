@@ -16,6 +16,7 @@
             {{if .AllowManualTags}}<button class="btn-icon btn-add-tag" title="Add Tag" onclick="showAddTagModal('{{.Name}}')">+</button>{{end}}
         </div>
     </div>
+    {{if .DiscoveryError}}<div class="alert alert-error">Discovery: {{.DiscoveryError}}</div>{{end}}
     <div class="plc-tags">
         {{if .Sections}}
         {{range .Sections}}
@@ -29,6 +30,7 @@
                 {{range .Tags}}
                 <div class="tag-item{{if .IsStruct}} has-children collapsed{{end}}"
                      data-name="{{.Name}}"
+                     data-is-file="{{.IsFile}}"
                      data-type="{{.Type}}"
                      data-alias="{{.Alias}}"
                      data-writable="{{.Writable}}"
@@ -48,7 +50,7 @@
                             {{if .Writable}}<span class="indicator indicator-write" title="Writable">W</span>{{end}}
                         </span>
                         <label class="publish-checkbox" onclick="event.stopPropagation()" title="Toggle publishing">
-                            <input type="checkbox" {{if .Enabled}}checked{{end}} onchange="quickTogglePublish(this)">
+                            <input type="checkbox" {{if .IsFile}}disabled{{end}} {{if .Enabled}}checked{{end}} onchange="quickTogglePublish(this)">
                         </label>
                         <span class="tag-name" title="{{.Name}}">{{.TreeDisplay}}</span>
                         {{if .IsStruct}}<span class="published-child-count" data-published-count="{{.PublishedChildCount}}">({{.PublishedChildCount}} published children)</span>{{end}}

@@ -1643,6 +1643,9 @@ func (t *PLCsTab) showInfoDialog() {
 
 	info += th.Label("Status", plc.GetStatus().String()) + "\n"
 	info += th.Label("Mode", plc.GetConnectionMode()) + "\n"
+	if err := plc.GetDiscoveryError(); err != nil {
+		info += th.Label("Discovery", tview.Escape(err.Error())) + "\n"
+	}
 
 	if err := plc.GetError(); err != nil {
 		info += fmt.Sprintf("%sError:%s %s\n", th.TagAccent, th.TagError, err.Error())

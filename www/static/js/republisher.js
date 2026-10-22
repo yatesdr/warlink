@@ -9,6 +9,7 @@ var expandedValueNodes = JSON.parse(localStorage.getItem('republisher-value-expa
 // Fetch a tag's value on demand if not already cached in the DOM.
 // Calls callback(tagItem) after the value is available.
 function ensureTagValue(plc, tagName, tagItem, callback) {
+    if (tagItem.dataset.isFile === 'true') { callback(tagItem); return; }
     var hasValue = !!tagItem.dataset.json;
     var needsMemberTypes = tagItem.dataset.isStruct === 'true' && !tagItem.dataset.memberTypes;
 
@@ -147,6 +148,7 @@ function handleTagClick(event, el) {
         try { memberTypes = JSON.parse(tagItem.dataset.memberTypes || 'null'); } catch (e) {}
         var info = {
             plc: plc,
+            isFile: tagItem.dataset.isFile === 'true',
             tagName: tagItem.dataset.name,
             path: '',  // root tag
             name: tagItem.dataset.name,
@@ -653,6 +655,11 @@ function updateDetailsPanel(info) {
 
     if (!info) {
         details.innerHTML = '<div class="details-placeholder">Select a tag to view details</div>';
+        return;
+    }
+
+    if (info.isFile) {
+        details.textContent = info.tagName + ' (' + info.type + ') — Select Add Tag to enter an element address.';
         return;
     }
 
@@ -1843,6 +1850,7 @@ function restoreState() {
 
         if (tagItem) {
             // Update the stored data from current DOM
+            selectedInfo.isFile = tagItem.dataset.isFile === 'true';
             selectedInfo.json = tagItem.dataset.json;
             selectedInfo.type = tagItem.dataset.type;
             selectedInfo.enabled = tagItem.dataset.enabled === 'true';
@@ -1956,6 +1964,9 @@ function showAddTagModal(plcName) {
         })
         .then(function(data) {
             buildTagModalFields(data, null);
+            if (selectedInfo && selectedInfo.plc === plcName && selectedInfo.isFile) {
+                document.getElementById('tag-modal-name').value = selectedInfo.tagName + ':';
+            }
             WarLink.showModal('tag-modal');
         })
         .catch(function(err) {
@@ -2004,7 +2015,7 @@ function buildTagModalFields(typeInfo, existing) {
     var types = typeInfo.types || [];
 
     // Build type options HTML
-    var defaultIdx = 3; // DINT default
+    var defaultIdx = ['slc500', 'micrologix', 'plc5'].indexOf(typeInfo.family) >= 0 ? 0 : 3;
     var typeOptionsHtml = '';
     for (var i = 0; i < types.length; i++) {
         var selected = '';

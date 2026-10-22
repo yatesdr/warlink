@@ -15,6 +15,7 @@ import (
 	"warlink/engine"
 	"github.com/yatesdr/plcio/logix"
 	"github.com/yatesdr/plcio/omron"
+	"github.com/yatesdr/plcio/pccc"
 	"warlink/plcman"
 	"github.com/yatesdr/plcio/s7"
 )
@@ -269,6 +270,8 @@ func (t *BrowserTab) getTypeName(typeCode uint16) string {
 	cfg := t.app.config.FindPLC(t.selectedPLC)
 	if cfg != nil {
 		switch cfg.GetFamily() {
+		case config.FamilySLC500, config.FamilyMicroLogix, config.FamilyPLC5:
+			return pccc.TypeName(typeCode)
 		case config.FamilyS7:
 			return s7.TypeName(typeCode)
 		case config.FamilyBeckhoff:
@@ -284,6 +287,9 @@ func (t *BrowserTab) getTypeName(typeCode uint16) string {
 // Discovery mode: strips to last dot segment (tree hierarchy provides context).
 // Manual mode: full name for top-level tags, last dot segment for UDT children.
 func (t *BrowserTab) computeShortName(tagName string) string {
+	if cfg := t.app.config.FindPLC(t.selectedPLC); cfg != nil && config.IsPCCC(cfg) {
+		return tagName
+	}
 	if !t.isManual {
 		if idx := strings.LastIndex(tagName, "."); idx >= 0 {
 			return tagName[idx+1:]
@@ -428,6 +434,9 @@ func (t *BrowserTab) toggleNodeSelection(node *tview.TreeNode) {
 		return
 	}
 
+	if t.isFileRow(tagInfo.Name) {
+		return
+	}
 	tagName := tagInfo.Name
 
 	// Track previous state to detect enable transition
@@ -540,6 +549,9 @@ func (t *BrowserTab) toggleNodeWritable(node *tview.TreeNode) {
 		return
 	}
 
+	if t.isFileRow(tagInfo.Name) {
+		return
+	}
 	tagName := tagInfo.Name
 
 	// Toggle writable state
@@ -704,6 +716,12 @@ func (t *BrowserTab) updateNodeText(node *tview.TreeNode, tag *driver.TagInfo, e
 	}
 
 	typeName := t.getTypeName(tag.TypeCode)
+	if t.isFileRow(tag.Name) {
+		checkbox, writeIndicator, udtIndicator = "", "", ""
+		if len(tag.Dimensions) > 0 {
+			typeName += fmt.Sprintf(" [%d elements]", tag.Dimensions[0])
+		}
+	}
 	shortName := t.computeShortName(tag.Name)
 
 	// For address-based PLCs (S7, Omron FINS), show alias or memloc as name, with (memloc) type
@@ -766,6 +784,9 @@ func (t *BrowserTab) showWriteDialog(node *tview.TreeNode) {
 		return
 	}
 
+	if t.isFileRow(tagInfo.Name) {
+		return
+	}
 	tagName := tagInfo.Name
 
 	// Check if tag is writable
@@ -889,6 +910,14 @@ func (t *BrowserTab) showTagDetails(tag *driver.TagInfo) {
 
 	sb.WriteString(th.Label("Name", tag.Name) + "\n")
 	sb.WriteString(th.Label("Type", t.getTypeName(tag.TypeCode)) + "\n")
+	if t.isFileRow(tag.Name) {
+		if len(tag.Dimensions) > 0 {
+			sb.WriteString(fmt.Sprintf("Elements: %d\n", tag.Dimensions[0]))
+		}
+		sb.WriteString("Press a to add an element address.\n")
+		t.details.SetText(sb.String())
+		return
+	}
 
 	// Get current value if available
 	plc := t.app.manager.GetPLC(t.selectedPLC)
@@ -992,6 +1021,11 @@ func (t *BrowserTab) showDetailedTagInfo(node *tview.TreeNode) {
 		return
 	}
 
+	if t.isFileRow(tagInfo.Name) {
+		t.showTagDetails(tagInfo)
+		return
+	}
+
 	th := CurrentTheme
 	// Bold accent tag: insert ::b before the closing ]
 	boldAccent := th.TagAccent[:len(th.TagAccent)-1] + "::b]"
@@ -1014,7 +1048,6 @@ func (t *BrowserTab) showDetailedTagInfo(node *tview.TreeNode) {
 	} else {
 		sb.WriteString(fmt.Sprintf("%sDimensions:%s scalar\n", th.TagAccent, th.TagReset))
 	}
-
 
 	sb.WriteString("\n" + boldAccent + "Live Value[-::-]\n")
 	sb.WriteString("─────────────────────────────\n")
@@ -1431,7 +1464,7 @@ func (t *BrowserTab) Refresh() {
 		t.lastConnectionStatus = selectedPLCStatus
 
 		// In manual mode, reload tags when types are resolved (ManualTagGen changes)
-		if t.isManual {
+		if t.isManualPLC() {
 			if plc := t.app.manager.GetPLC(t.selectedPLC); plc != nil {
 				gen := plc.GetManualTagGen()
 				if gen != t.lastManualTagGen {
@@ -1580,7 +1613,7 @@ func (t *BrowserTab) loadTags() {
 
 	plc := t.app.manager.GetPLC(t.selectedPLC)
 
-	isManual := !cfg.SupportsDiscovery()
+	isManual := config.ManualTagsAllowed(cfg)
 	t.isManual = isManual
 
 	var tags []driver.TagInfo
@@ -1605,6 +1638,12 @@ func (t *BrowserTab) loadTags() {
 			var ok bool
 
 			switch family {
+			case config.FamilySLC500, config.FamilyMicroLogix, config.FamilyPLC5:
+				typeCode, ok = pccc.TypeCodeFromName(sel.DataType)
+				if !ok {
+					typeCode = pccc.TypeInteger
+				}
+				typeName = pccc.TypeName(typeCode)
 			case config.FamilyS7:
 				typeCode, ok = s7.TypeCodeFromName(sel.DataType)
 				if !ok {
@@ -1924,6 +1963,12 @@ func (t *BrowserTab) createTagNodeWithError(tag *driver.TagInfo, enabled, writab
 	}
 
 	typeName := t.getTypeName(tag.TypeCode)
+	if t.isFileRow(tag.Name) {
+		checkbox, writeIndicator, udtIndicator = "", "", ""
+		if len(tag.Dimensions) > 0 {
+			typeName += fmt.Sprintf(" [%d elements]", tag.Dimensions[0])
+		}
+	}
 	shortName := t.computeShortName(tag.Name)
 
 	// For address-based PLCs (S7, Omron FINS), show alias or memloc as name, with (memloc) type
@@ -2015,7 +2060,23 @@ func (t *BrowserTab) isManualPLC() bool {
 	if cfg == nil {
 		return false
 	}
-	return !cfg.SupportsDiscovery()
+	return config.ManualTagsAllowed(cfg)
+}
+
+func (t *BrowserTab) isFileRow(name string) bool {
+	cfg := t.app.config.FindPLC(t.selectedPLC)
+	return cfg != nil && config.IsPCCCFile(cfg, name)
+}
+
+func pcccType(family config.PLCFamily) pccc.PLCType {
+	switch family {
+	case config.FamilyPLC5:
+		return pccc.TypePLC5
+	case config.FamilyMicroLogix:
+		return pccc.TypeMicroLogix
+	default:
+		return pccc.TypeSLC500
+	}
 }
 
 // showServicesDialog shows a dialog to configure which services a tag publishes to.
@@ -2163,12 +2224,15 @@ func (t *BrowserTab) showAddTagDialog() {
 
 	// Address-based PLCs (S7, Omron FINS) show Alias first, then Address
 	// Tag-based PLCs (Logix, Omron EIP) show Tag Name first, then Alias
-	isAddressBased := family == config.FamilyS7 || (family == config.FamilyOmron && cfg.IsOmronFINS())
+	isAddressBased := config.IsPCCC(cfg) || family == config.FamilyS7 || (family == config.FamilyOmron && cfg.IsOmronFINS())
 
 	var typeOptions []string
 	var addressLabel string
 
 	switch family {
+	case config.FamilySLC500, config.FamilyMicroLogix, config.FamilyPLC5:
+		typeOptions = pccc.SupportedTypeNames()
+		addressLabel = "Data Table Address:"
 	case config.FamilyS7:
 		typeOptions = s7.SupportedTypeNames()
 		addressLabel = "DB.Offset:"
@@ -2184,16 +2248,26 @@ func (t *BrowserTab) showAddTagDialog() {
 		addressLabel = "Tag Name:"
 	}
 
+	defaultType := 3
+	initialAddress := ""
+	if config.IsPCCC(cfg) {
+		defaultType = 0
+		if node := t.tree.GetCurrentNode(); node != nil {
+			if tag, ok := node.GetReference().(*driver.TagInfo); ok && t.isFileRow(tag.Name) {
+				initialAddress = tag.Name + ":"
+			}
+		}
+	}
 	if isAddressBased {
 		// Address-based: Alias first, then Type, then Offset/Address
 		form.AddInputField("Alias:", "", 30, nil, nil)
-		form.AddDropDown("Data Type:", typeOptions, 3, nil) // Default to DINT (index 3)
-		form.AddInputField(addressLabel, "", 30, nil, nil)
+		form.AddDropDown("Data Type:", typeOptions, defaultType, nil)
+		form.AddInputField(addressLabel, initialAddress, 30, nil, nil)
 		form.AddCheckbox("Writable:", false, nil)
 	} else {
 		// Tag-based: Tag Name, Type, Alias
-		form.AddInputField(addressLabel, "", 30, nil, nil)
-		form.AddDropDown("Data Type:", typeOptions, 3, nil) // Default to DINT (index 3)
+		form.AddInputField(addressLabel, initialAddress, 30, nil, nil)
+		form.AddDropDown("Data Type:", typeOptions, defaultType, nil)
 		form.AddInputField("Alias:", "", 30, nil, nil)
 		form.AddCheckbox("Writable:", false, nil)
 	}
@@ -2217,6 +2291,11 @@ func (t *BrowserTab) showAddTagDialog() {
 
 		// Validate address format based on PLC family
 		switch family {
+		case config.FamilySLC500, config.FamilyMicroLogix, config.FamilyPLC5:
+			if _, err := pccc.ParseAddressFor(tagName, pcccType(family)); err != nil {
+				t.app.showErrorWithFocus("Invalid Address", err.Error(), form)
+				return
+			}
 		case config.FamilyS7:
 			if err := s7.ValidateAddress(tagName); err != nil {
 				t.app.showErrorWithFocus("Invalid Address", err.Error(), form)
@@ -2294,12 +2373,15 @@ func (t *BrowserTab) showEditTagDialog(node *tview.TreeNode) {
 
 	// Determine PLC family and use appropriate labels/types
 	family := cfg.GetFamily()
-	isAddressBased := family == config.FamilyS7 || (family == config.FamilyOmron && cfg.IsOmronFINS())
+	isAddressBased := config.IsPCCC(cfg) || family == config.FamilyS7 || (family == config.FamilyOmron && cfg.IsOmronFINS())
 
 	var typeOptions []string
 	var addressLabel string
 
 	switch family {
+	case config.FamilySLC500, config.FamilyMicroLogix, config.FamilyPLC5:
+		typeOptions = pccc.SupportedTypeNames()
+		addressLabel = "Data Table Address:"
 	case config.FamilyS7:
 		typeOptions = s7.SupportedTypeNames()
 		addressLabel = "DB.Offset:"
@@ -2316,6 +2398,9 @@ func (t *BrowserTab) showEditTagDialog(node *tview.TreeNode) {
 	}
 
 	selectedType := 3 // Default to DINT
+	if config.IsPCCC(cfg) {
+		selectedType = 0
+	}
 	for i, opt := range typeOptions {
 		if opt == tagSel.DataType {
 			selectedType = i
@@ -2358,6 +2443,11 @@ func (t *BrowserTab) showEditTagDialog(node *tview.TreeNode) {
 
 		// Validate address format based on PLC family
 		switch family {
+		case config.FamilySLC500, config.FamilyMicroLogix, config.FamilyPLC5:
+			if _, err := pccc.ParseAddressFor(tagName, pcccType(family)); err != nil {
+				t.app.showErrorWithFocus("Invalid Address", err.Error(), form)
+				return
+			}
 		case config.FamilyS7:
 			if err := s7.ValidateAddress(tagName); err != nil {
 				t.app.showErrorWithFocus("Invalid Address", err.Error(), form)

@@ -2,7 +2,7 @@ module warlink
 
 go 1.26.0
 
-require github.com/yatesdr/plcio v0.3.3
+require github.com/yatesdr/plcio v0.3.4
 
 require (
 	github.com/eclipse/paho.mqtt.golang v1.5.1
@@ -37,3 +37,6 @@ require (
 	golang.org/x/term v0.46.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 )
+
+// DEV ONLY: remove when plcio v0.3.4 is tagged
+replace github.com/yatesdr/plcio => ../plcio

@@ -504,6 +504,7 @@ func (h *Handlers) getPLCsData() []PLCData {
 
 // RepublisherPLC holds PLC data with sections for the republisher view.
 type RepublisherPLC struct {
+	DiscoveryError  string
 	Name              string
 	Address           string
 	Family            string
@@ -531,6 +532,7 @@ type PublishedChild struct {
 
 // RepublisherTag holds tag display data for the republisher view.
 type RepublisherTag struct {
+	IsFile              bool
 	Name              string
 	Alias             string
 	Type              string
@@ -676,6 +678,10 @@ func (h *Handlers) getRepublisherData() []RepublisherPLC {
 			AllowManualTags: plc.AllowManualTags(),
 		}
 
+		if err := plc.GetDiscoveryError(); err != nil {
+			rp.DiscoveryError = err.Error()
+		}
+
 		// Get runtime data
 		tags := plc.GetTags()
 		programs := plc.GetPrograms()
@@ -723,6 +729,14 @@ func (h *Handlers) getRepublisherData() []RepublisherPLC {
 
 		for _, tag := range tags {
 			rt := h.buildRepublisherTag(tag.Name, tag.TypeName, configMap, childTagsMap, values, lastChanged, lastPollStr, addressBased, isManual)
+			if config.IsPCCCFile(plc.Config, tag.Name) {
+				rt.IsFile = true
+				rt.Enabled, rt.Writable, rt.IsStruct = false, false, false
+				rt.TreeDisplay = fmt.Sprintf("%s (%s)", tag.Name, tag.TypeName)
+				if len(tag.Dimensions) > 0 {
+					rt.TreeDisplay += fmt.Sprintf(" [%d elements]", tag.Dimensions[0])
+				}
+			}
 
 			if strings.HasPrefix(tag.Name, "Program:") {
 				// Logix-style: "Program:MainProgram.tagname"

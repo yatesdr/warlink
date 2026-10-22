@@ -308,6 +308,15 @@ type TagCreateRequest struct {
 	Alias    string `json:"alias"`
 }
 
+func (h *Handlers) rejectFileRow(w http.ResponseWriter, plcName, tagName string) bool {
+	cfg := h.managers.GetConfig().FindPLC(plcName)
+	if cfg != nil && config.IsPCCCFile(cfg, tagName) {
+		http.Error(w, "Select an element address using Add Tag", http.StatusBadRequest)
+		return true
+	}
+	return false
+}
+
 // handleTagRead reads a tag's current value on demand.
 // Falls back to cached values when the PLC is offline.
 func (h *Handlers) handleTagRead(w http.ResponseWriter, r *http.Request) {
@@ -315,6 +324,9 @@ func (h *Handlers) handleTagRead(w http.ResponseWriter, r *http.Request) {
 	plcName, _ = url.PathUnescape(plcName)
 	tagName := chi.URLParam(r, "tag")
 	tagName, _ = url.PathUnescape(tagName)
+	if h.rejectFileRow(w, plcName, tagName) {
+		return
+	}
 
 	plcMan := h.managers.GetPLCMan()
 	tv, err := plcMan.ReadTag(plcName, tagName)
@@ -363,6 +375,9 @@ func (h *Handlers) handleTagUpdate(w http.ResponseWriter, r *http.Request) {
 	plcName, _ = url.PathUnescape(plcName)
 	tagName := chi.URLParam(r, "tag")
 	tagName, _ = url.PathUnescape(tagName)
+	if h.rejectFileRow(w, plcName, tagName) {
+		return
+	}
 
 	var req TagUpdateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -397,6 +412,20 @@ func (h *Handlers) handleTagPut(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request: "+err.Error(), http.StatusBadRequest)
 		return
+	}
+
+	if cfg := h.managers.GetConfig().FindPLC(plcName); cfg != nil && config.IsPCCC(cfg) {
+		plcType := pccc.TypeSLC500
+		if cfg.GetFamily() == config.FamilyPLC5 {
+			plcType = pccc.TypePLC5
+		}
+		if cfg.GetFamily() == config.FamilyMicroLogix {
+			plcType = pccc.TypeMicroLogix
+		}
+		if _, err := pccc.ParseAddressFor(tagName, plcType); err != nil {
+			http.Error(w, "Invalid address: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	_, err := h.engine.CreateOrUpdateTag(plcName, tagName, engine.TagCreateOrUpdateRequest{
@@ -494,6 +523,9 @@ func (h *Handlers) handleTagWrite(w http.ResponseWriter, r *http.Request) {
 	plcName, _ = url.PathUnescape(plcName)
 	tagName := chi.URLParam(r, "tag")
 	tagName, _ = url.PathUnescape(tagName)
+	if h.rejectFileRow(w, plcName, tagName) {
+		return
+	}
 
 	var req TagWriteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
