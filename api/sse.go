@@ -65,7 +65,6 @@ type apiHealthUpdate struct {
 type apiSSEClient struct {
 	id     string
 	events chan sseEvent
-	done   chan struct{}
 }
 
 // eventHub manages SSE client connections and broadcasts events.
@@ -188,10 +187,13 @@ func (h *handlers) handleSSE(w http.ResponseWriter, r *http.Request) {
 	client := &apiSSEClient{
 		id:     clientID,
 		events: make(chan sseEvent, 64),
-		done:   make(chan struct{}),
 	}
 
-	h.hub.register <- client
+	select {
+	case h.hub.register <- client:
+	case <-h.hub.done:
+		return
+	}
 
 	notify := r.Context().Done()
 
@@ -204,7 +206,10 @@ func (h *handlers) handleSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-notify:
-			h.hub.unregister <- client
+			select {
+			case h.hub.unregister <- client:
+			case <-h.hub.done:
+			}
 			return
 
 		case event, ok := <-client.events:

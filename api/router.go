@@ -185,6 +185,12 @@ func (h *handlers) writeJSON(w http.ResponseWriter, v interface{}) {
 	json.NewEncoder(w).Encode(v)
 }
 
+func (h *handlers) writeJSONStatus(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
 func (h *handlers) writeError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -505,8 +511,7 @@ func (h *handlers) handleWrite(w http.ResponseWriter, r *http.Request) {
 			Error:     fmt.Sprintf("PLC name mismatch: URL has '%s', request has '%s'", plc.Config.Name, req.PLC),
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		}
-		w.WriteHeader(http.StatusBadRequest)
-		h.writeJSON(w, resp)
+		h.writeJSONStatus(w, http.StatusBadRequest, resp)
 		return
 	}
 
@@ -522,8 +527,7 @@ func (h *handlers) handleWrite(w http.ResponseWriter, r *http.Request) {
 			Error:     "PLC not connected",
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		}
-		w.WriteHeader(http.StatusServiceUnavailable)
-		h.writeJSON(w, resp)
+		h.writeJSONStatus(w, http.StatusServiceUnavailable, resp)
 		return
 	}
 
@@ -536,8 +540,7 @@ func (h *handlers) handleWrite(w http.ResponseWriter, r *http.Request) {
 			Error:     "tag not found",
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		}
-		w.WriteHeader(http.StatusNotFound)
-		h.writeJSON(w, resp)
+		h.writeJSONStatus(w, http.StatusNotFound, resp)
 		return
 	}
 
@@ -550,8 +553,7 @@ func (h *handlers) handleWrite(w http.ResponseWriter, r *http.Request) {
 			Error:     "tag is not writable",
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		}
-		w.WriteHeader(http.StatusForbidden)
-		h.writeJSON(w, resp)
+		h.writeJSONStatus(w, http.StatusForbidden, resp)
 		return
 	}
 
@@ -585,7 +587,8 @@ func (h *handlers) handleWrite(w http.ResponseWriter, r *http.Request) {
 	}
 	if writeErr != nil {
 		resp.Error = writeErr.Error()
-		w.WriteHeader(http.StatusInternalServerError)
+		h.writeJSONStatus(w, http.StatusInternalServerError, resp)
+		return
 	}
 
 	h.writeJSON(w, resp)

@@ -81,6 +81,18 @@ func (e *Engine) UpdateTag(plcName, tagName string, req TagUpdateRequest) error 
 		if req.Writable != nil {
 			newTag.Writable = *req.Writable
 		}
+		if req.NoREST != nil {
+			newTag.NoREST = *req.NoREST
+		}
+		if req.NoMQTT != nil {
+			newTag.NoMQTT = *req.NoMQTT
+		}
+		if req.NoKafka != nil {
+			newTag.NoKafka = *req.NoKafka
+		}
+		if req.NoValkey != nil {
+			newTag.NoValkey = *req.NoValkey
+		}
 		if len(req.AddIgnore) > 0 {
 			newTag.IgnoreChanges = req.AddIgnore
 		}

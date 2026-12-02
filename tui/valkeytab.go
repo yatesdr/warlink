@@ -182,7 +182,7 @@ func (t *ValkeyTab) showAddDialog() {
 
 	form.AddInputField("Name:", "", 20, nil, nil)
 	form.AddInputField("Address:", "localhost:6379", 30, nil, nil)
-	form.AddInputField("Password:", "", 20, nil, nil)
+	form.AddPasswordField("Password:", "", 20, '*', nil)
 	form.AddInputField("Database:", "0", 5, acceptDigits, nil)
 	form.AddInputField("Selector:", "factory", 20, nil, nil)
 	form.AddInputField("Key TTL (sec):", "0", 8, acceptDigits, nil)

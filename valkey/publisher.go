@@ -494,8 +494,15 @@ func (p *Publisher) writebackListener(client valkeyClient, stop <-chan struct{})
 
 		if err != nil {
 			if err != redis.Nil {
-				// Log error but continue
+				// Back off briefly on connection/Redis errors to avoid spinning CPU.
 				debugLog("Valkey write queue error: %v", err)
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-stop:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 			continue
 		}

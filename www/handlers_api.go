@@ -2,7 +2,6 @@ package www
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"net/http"
 	"net/url"
@@ -1299,19 +1298,6 @@ func (h *Handlers) handlePLCTags(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(tags)
 }
 
-// flattenTagValue recursively walks a map value and appends child paths with dot notation.
-func flattenTagValue(prefix string, m map[string]interface{}, results *[]plcTagEntry) {
-	for key, val := range m {
-		path := prefix + "." + key
-		typeName := goValueTypeName(val)
-		*results = append(*results, plcTagEntry{Name: path, Type: typeName})
-
-		if child, ok := val.(map[string]interface{}); ok {
-			flattenTagValue(path, child, results)
-		}
-	}
-}
-
 func ruleStatusString(s rule.Status) string {
 	switch s {
 	case rule.StatusArmed:
@@ -1326,28 +1312,6 @@ func ruleStatusString(s rule.Status) string {
 		return "error"
 	default:
 		return "disabled"
-	}
-}
-
-// goValueTypeName derives a PLC-style type name from a Go value.
-func goValueTypeName(val interface{}) string {
-	switch val.(type) {
-	case bool:
-		return "BOOL"
-	case float64:
-		return "REAL"
-	case int64, int:
-		return "DINT"
-	case uint64:
-		return "UDINT"
-	case string:
-		return "STRING"
-	case map[string]interface{}:
-		return "Struct"
-	case []interface{}:
-		return "Array"
-	default:
-		return fmt.Sprintf("%T", val)
 	}
 }
 

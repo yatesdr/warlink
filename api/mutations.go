@@ -91,8 +91,7 @@ func (h *handlers) handleCreatePLC(w http.ResponseWriter, r *http.Request) {
 		h.writeEngineError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	h.writeJSON(w, map[string]string{"status": "created"})
+	h.writeJSONStatus(w, http.StatusCreated, map[string]string{"status": "created"})
 }
 
 func (h *handlers) handleUpdatePLC(w http.ResponseWriter, r *http.Request) {
@@ -160,8 +159,7 @@ func (h *handlers) handleCreateMQTT(w http.ResponseWriter, r *http.Request) {
 		h.writeEngineError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	h.writeJSON(w, map[string]string{"status": "created"})
+	h.writeJSONStatus(w, http.StatusCreated, map[string]string{"status": "created"})
 }
 
 func (h *handlers) handleUpdateMQTT(w http.ResponseWriter, r *http.Request) {
@@ -229,8 +227,7 @@ func (h *handlers) handleCreateValkey(w http.ResponseWriter, r *http.Request) {
 		h.writeEngineError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	h.writeJSON(w, map[string]string{"status": "created"})
+	h.writeJSONStatus(w, http.StatusCreated, map[string]string{"status": "created"})
 }
 
 func (h *handlers) handleUpdateValkey(w http.ResponseWriter, r *http.Request) {
@@ -332,8 +329,7 @@ func (h *handlers) handleCreateKafka(w http.ResponseWriter, r *http.Request) {
 		h.writeEngineError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	h.writeJSON(w, map[string]string{"status": "created"})
+	h.writeJSONStatus(w, http.StatusCreated, map[string]string{"status": "created"})
 }
 
 func (h *handlers) handleUpdateKafka(w http.ResponseWriter, r *http.Request) {
@@ -421,8 +417,7 @@ func (h *handlers) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		h.writeEngineError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	h.writeJSON(w, map[string]string{"status": "created"})
+	h.writeJSONStatus(w, http.StatusCreated, map[string]string{"status": "created"})
 }
 
 func (h *handlers) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
@@ -502,8 +497,7 @@ func (h *handlers) handleCreateTagPack(w http.ResponseWriter, r *http.Request) {
 		h.writeEngineError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	h.writeJSON(w, map[string]string{"status": "created"})
+	h.writeJSONStatus(w, http.StatusCreated, map[string]string{"status": "created"})
 }
 
 func (h *handlers) handleUpdateTagPack(w http.ResponseWriter, r *http.Request) {
@@ -562,8 +556,7 @@ func (h *handlers) handleAddTagPackMember(w http.ResponseWriter, r *http.Request
 		h.writeEngineError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusCreated)
-	h.writeJSON(w, map[string]string{"status": "added"})
+	h.writeJSONStatus(w, http.StatusCreated, map[string]string{"status": "added"})
 }
 
 func (h *handlers) handleGetTagPack(w http.ResponseWriter, r *http.Request) {

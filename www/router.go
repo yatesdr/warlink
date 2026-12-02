@@ -28,6 +28,7 @@ type Handlers struct {
 	sessions     *sessionStore
 	tmpl         *template.Template
 	eventHub     *EventHub
+	stopSSE      func()
 	repubCacheMu sync.RWMutex
 	repubCache   map[string]*repubCacheEntry
 }
@@ -62,7 +63,7 @@ func newHandlers(cfg *config.WebUIConfig, managers engine.Managers, eng *engine.
 	}).ParseFS(templatesFS, "templates/*.html", "templates/partials/*.html"))
 
 	// Set up event listeners for SSE broadcasting
-	h.setupEventListeners()
+	h.stopSSE = h.setupEventListeners()
 
 	return h
 }
@@ -214,7 +215,11 @@ func NewRouter(cfg *config.WebUIConfig, managers engine.Managers, eng *engine.En
 		})
 	})
 
-	return r, func() { h.eventHub.Stop() }
+	return r, func() {
+		if h.stopSSE != nil {
+			h.stopSSE()
+		}
+	}
 }
 
 // authMiddleware checks if the user is authenticated and enforces password change and namespace setup.

@@ -2224,7 +2224,17 @@ func (m *Manager) GetTagValueChange(plcName, tagName string) *ValueChange {
 	plc.mu.RLock()
 	defer plc.mu.RUnlock()
 
+	family := plc.Config.GetFamily()
+
 	val, ok := plc.Values[tagName]
+	if !ok && family == config.FamilyS7 {
+		for k, v := range plc.Values {
+			if strings.EqualFold(k, tagName) {
+				val, ok = v, true
+				break
+			}
+		}
+	}
 	if !ok {
 		logging.DebugLog("plcman", "GetTagValueChange: tag %s not in Values map for PLC %s", tagName, plcName)
 		return nil
@@ -2243,7 +2253,7 @@ func (m *Manager) GetTagValueChange(plcName, tagName string) *ValueChange {
 	var alias string
 	var noREST, noMQTT, noKafka, noValkey bool
 	for _, tag := range plc.Config.Tags {
-		if tag.Name == tagName {
+		if tag.Name == tagName || (family == config.FamilyS7 && strings.EqualFold(tag.Name, tagName)) {
 			writable = tag.Writable
 			alias = tag.Alias
 			noREST = tag.NoREST
@@ -2254,7 +2264,6 @@ func (m *Manager) GetTagValueChange(plcName, tagName string) *ValueChange {
 		}
 	}
 
-	family := plc.Config.GetFamily()
 	vc := &ValueChange{
 		PLCName:  plcName,
 		TagName:  tagName,
@@ -2448,6 +2457,9 @@ func (m *Manager) ReadTagValues(plcName string, tagNames []string) (map[string]i
 
 	values, err := drv.Read(requests)
 	if err != nil {
+		if drv.IsConnectionError(err) {
+			m.handleConnectionError(plcName, plc, drv, err)
+		}
 		return nil, err
 	}
 

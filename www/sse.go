@@ -102,7 +102,6 @@ type EntityChangeUpdate struct {
 type sseClient struct {
 	id     string
 	events chan SSEEvent
-	done   chan struct{}
 }
 
 // EventHub manages SSE client connections and broadcasts events.
@@ -237,11 +236,14 @@ func (h *Handlers) handleSSERepublisher(w http.ResponseWriter, r *http.Request) 
 	client := &sseClient{
 		id:     clientID,
 		events: make(chan SSEEvent, 64),
-		done:   make(chan struct{}),
 	}
 
 	// Register client
-	h.eventHub.register <- client
+	select {
+	case h.eventHub.register <- client:
+	case <-h.eventHub.done:
+		return
+	}
 
 	// Set up cleanup on disconnect
 	notify := r.Context().Done()
@@ -259,7 +261,10 @@ func (h *Handlers) handleSSERepublisher(w http.ResponseWriter, r *http.Request) 
 		select {
 		case <-notify:
 			// Client disconnected
-			h.eventHub.unregister <- client
+			select {
+			case h.eventHub.unregister <- client:
+			case <-h.eventHub.done:
+			}
 			return
 
 		case event, ok := <-client.events:
@@ -285,12 +290,15 @@ func (h *Handlers) handleSSERepublisher(w http.ResponseWriter, r *http.Request) 
 }
 
 // setupEventListeners registers listeners with plcman and engine EventBus to broadcast events.
-func (h *Handlers) setupEventListeners() {
+// Returns a cleanup function that removes all registered listeners and stops the EventHub.
+func (h *Handlers) setupEventListeners() func() {
 	plcMan := h.managers.GetPLCMan()
 	cfg := h.managers.GetConfig()
 
+	var cleanups []func()
+
 	// Listen for value changes
-	plcMan.AddOnValueChangeListener(func(changes []plcman.ValueChange) {
+	valID := plcMan.AddOnValueChangeListener(func(changes []plcman.ValueChange) {
 		for _, change := range changes {
 			tag := change.TagName
 			if change.Alias != "" {
@@ -307,9 +315,10 @@ func (h *Handlers) setupEventListeners() {
 			})
 		}
 	})
+	cleanups = append(cleanups, func() { plcMan.RemoveOnValueChangeListener(valID) })
 
 	// Listen for PLC status changes
-	plcMan.AddOnChangeListener(func() {
+	changeID := plcMan.AddOnChangeListener(func() {
 		// Get current status of all PLCs and broadcast
 		plcs := plcMan.ListPLCs()
 		for _, plc := range plcs {
@@ -357,11 +366,12 @@ func (h *Handlers) setupEventListeners() {
 			})
 		}
 	})
+	cleanups = append(cleanups, func() { plcMan.RemoveOnChangeListener(changeID) })
 
 	// Subscribe to Engine EventBus for CRUD and config events.
 	// This replaces manual broadcastEntityChange/broadcastConfigChange calls in handlers.
 	if h.engine != nil {
-	h.engine.Events.Subscribe(func(evt engine.Event) {
+	engSubID := h.engine.Events.Subscribe(func(evt engine.Event) {
 		switch evt.Type {
 		// PLC CRUD
 		case engine.EventPLCCreated:
@@ -450,11 +460,12 @@ func (h *Handlers) setupEventListeners() {
 			h.eventHub.broadcastEntityChange("rule", "remove", evt.Payload.(engine.RuleEvent).Name)
 		}
 	})
+	cleanups = append(cleanups, func() { h.engine.Events.Unsubscribe(engSubID) })
 	}
 
 	// Subscribe to debug log messages
 	if store := tui.GetDebugStore(); store != nil {
-		store.Subscribe(func(msg tui.LogMessage) {
+		debugSubID := store.Subscribe(func(msg tui.LogMessage) {
 			h.eventHub.Broadcast(SSEEvent{
 				Type: "debug-log",
 				Data: DebugLogUpdate{
@@ -464,10 +475,21 @@ func (h *Handlers) setupEventListeners() {
 				},
 			})
 		})
+		cleanups = append(cleanups, func() { store.Unsubscribe(debugSubID) })
 	}
 
 	// Start service status polling goroutine
 	go h.pollServiceStatuses()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for _, fn := range cleanups {
+				fn()
+			}
+			h.eventHub.Stop()
+		})
+	}
 }
 
 // pollServiceStatuses periodically checks MQTT/Valkey/Kafka/Rule statuses and broadcasts changes.

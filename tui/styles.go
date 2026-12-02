@@ -673,30 +673,6 @@ func ApplyModalTheme(modal *tview.Modal) {
 	modal.SetBorder(true)
 }
 
-// Legacy color variables - now derived from CurrentTheme for backwards compatibility
-// These are kept for any code that directly references them
-var (
-	ColorPrimary    = CurrentTheme.Primary
-	ColorSecondary  = CurrentTheme.Secondary
-	ColorAccent     = CurrentTheme.Accent
-	ColorError      = CurrentTheme.Error
-	ColorDisabled   = CurrentTheme.TextDim
-	ColorConnected  = CurrentTheme.Success
-	ColorDisconnect = CurrentTheme.TextDim
-	ColorBackground = CurrentTheme.Background
-	ColorText       = CurrentTheme.Text
-	ColorSelected   = CurrentTheme.Primary
-)
-
-// Legacy status indicators - now derived from CurrentTheme
-// Note: These are initialized once at startup; use CurrentTheme.Status* for dynamic theming
-var (
-	StatusIndicatorConnected    = CurrentTheme.StatusConnected
-	StatusIndicatorDisconnected = CurrentTheme.StatusDisconnected
-	StatusIndicatorConnecting   = CurrentTheme.StatusConnecting
-	StatusIndicatorError        = CurrentTheme.StatusError
-)
-
 // TagDisplayInfo contains display information for a tag.
 type TagDisplayInfo struct {
 	IsEnabled bool   // Whether the tag is enabled/monitored in Browser
@@ -730,21 +706,6 @@ var (
 	IndicatorGreen = tcell.ColorGreen
 	IndicatorRed   = tcell.ColorRed
 	IndicatorGray  = tcell.ColorGray
-)
-
-// Box drawing characters (Unicode defaults)
-const (
-	BoxHorizontal  = "─"
-	BoxVertical    = "│"
-	BoxTopLeft     = "┌"
-	BoxTopRight    = "┐"
-	BoxBottomLeft  = "└"
-	BoxBottomRight = "┘"
-	BoxCross       = "┼"
-	BoxTeeRight    = "├"
-	BoxTeeLeft     = "┤"
-	BoxTeeDown     = "┬"
-	BoxTeeUp       = "┴"
 )
 
 // ASCIIModeEnabled tracks whether ASCII mode is active for terminals without Unicode support.

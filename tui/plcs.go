@@ -1461,15 +1461,15 @@ func (t *PLCsTab) buildEditForm(state *editFormState) {
 
 		// Close dialog first
 		t.app.closeModal(pageName)
-		t.app.setStatus(fmt.Sprintf("Updating PLC: %s...", state.name))
+		plcName := state.originalName
+		t.app.setStatus(fmt.Sprintf("Updating PLC: %s...", plcName))
 
 		// Reconnect in background to apply changes
-		newName := state.name
 		go func() {
-			t.app.engine.ReconnectPLC(newName)
+			t.app.engine.ReconnectPLC(plcName)
 			t.app.QueueUpdateDraw(func() {
 				t.Refresh()
-				t.app.setStatus(fmt.Sprintf("Updated PLC: %s", newName))
+				t.app.setStatus(fmt.Sprintf("Updated PLC: %s", plcName))
 			})
 		}()
 	})

@@ -2423,6 +2423,7 @@ func (t *BrowserTab) showEditTagDialog(node *tview.TreeNode) {
 	}
 
 	originalName := tagSel.Name
+	originalEnabled := tagSel.Enabled
 
 	form.AddButton("Save", func() {
 		var tagName, alias string
@@ -2476,11 +2477,17 @@ func (t *BrowserTab) showEditTagDialog(node *tview.TreeNode) {
 		if _, err := t.app.engine.CreateOrUpdateTag(t.selectedPLC, tagName, engine.TagCreateOrUpdateRequest{
 			DataType: typeOptions[typeIdx],
 			Alias:    alias,
-			Enabled:  true,
+			Enabled:  originalEnabled,
 			Writable: writable,
 		}); err != nil {
 			t.app.showErrorWithFocus("Error", err.Error(), form)
 			return
+		}
+		if tagName != originalName {
+			if err := t.app.engine.DeleteTag(t.selectedPLC, originalName); err != nil {
+				t.app.showErrorWithFocus("Error", err.Error(), form)
+				return
+			}
 		}
 
 		t.app.closeModal(pageName)

@@ -45,5 +45,6 @@ Thumbs.db
 *.log
 /tmp/
 
-# Internal test scripts
+# Internal test scripts & local reference material
 auto-test/
+omron-ref/

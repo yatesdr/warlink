@@ -228,9 +228,7 @@ func (m *Manager) TestFireRule(name string) error {
 
 // GetRuleStatus returns the status of a specific rule.
 func (m *Manager) GetRuleStatus(name string) (Status, error, int64, time.Time) {
-	if !m.mu.TryRLock() {
-		return StatusFiring, nil, 0, time.Time{}
-	}
+	m.mu.RLock()
 	rule, exists := m.rules[name]
 	m.mu.RUnlock()
 
