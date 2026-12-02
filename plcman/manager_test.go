@@ -165,3 +165,94 @@ func TestSuccessfulPollAdvancesCacheTimestamp(t *testing.T) {
 		t.Fatalf("expected cached counter 514, got %v", got)
 	}
 }
+
+func TestAllNonConnectionTagErrorsDoNotAdvanceLastPoll(t *testing.T) {
+	updatedAt := time.Date(2026, time.November, 30, 14, 34, 0, 0, time.UTC)
+	mspErr := fmt.Errorf("ReadMultiple: MSP failed with status 0x08")
+	structErr := fmt.Errorf("CIP error: Path Unknown (0x05)")
+	plc := &ManagedPLC{
+		Config: &config.PLCConfig{
+			Name:    "Press-400 Ton",
+			Enabled: false,
+			Tags: []driver.TagSelection{
+				{Name: "Counter", Enabled: true},
+				{Name: "StatusStruct", Enabled: true},
+			},
+		},
+		Driver: &stubDriver{
+			connected: true,
+			readValues: []*driver.TagValue{
+				{Name: "Counter", Error: mspErr},
+				{Name: "StatusStruct", Error: structErr},
+			},
+		},
+		Values:          make(map[string]*TagValue),
+		Status:          StatusConnected,
+		LastPoll:        updatedAt,
+		valuesUpdatedAt: updatedAt,
+	}
+
+	w := newPLCWorker(plc, NewManager(time.Second), time.Second)
+	w.poll()
+
+	if plc.LastPoll != updatedAt {
+		t.Fatalf("all-error poll advanced LastPoll from %v to %v", updatedAt, plc.LastPoll)
+	}
+	if plc.valuesUpdatedAt != updatedAt {
+		t.Fatalf("all-error poll advanced valuesUpdatedAt from %v to %v", updatedAt, plc.valuesUpdatedAt)
+	}
+	if plc.LastError == nil {
+		t.Fatal("expected plc.LastError to be set when all polled tags fail")
+	}
+	if _, _, workerErr := w.GetStats(); workerErr == nil {
+		t.Fatal("expected worker lastError to be set when all polled tags fail")
+	}
+	if plc.Values["Counter"] == nil || plc.Values["Counter"].Error == nil {
+		t.Fatal("expected per-tag error to be recorded in plc.Values")
+	}
+	if plc.Values["StatusStruct"] == nil || plc.Values["StatusStruct"].Error == nil {
+		t.Fatal("expected struct tag error to be recorded in plc.Values")
+	}
+}
+
+func TestPartialTagErrorsStillAdvanceLastPoll(t *testing.T) {
+	updatedAt := time.Now().Add(-time.Hour)
+	plc := &ManagedPLC{
+		Config: &config.PLCConfig{
+			Name:    "Press-400 Ton",
+			Enabled: false,
+			Tags: []driver.TagSelection{
+				{Name: "GoodTag", Enabled: true},
+				{Name: "BadTag", Enabled: true},
+			},
+		},
+		Driver: &stubDriver{
+			connected: true,
+			readValues: []*driver.TagValue{
+				{Name: "GoodTag", Value: int32(42), StableValue: int32(42)},
+				{Name: "BadTag", Error: fmt.Errorf("CIP error: Path Segment Error (0x04)")},
+			},
+		},
+		Values:          make(map[string]*TagValue),
+		Status:          StatusConnected,
+		LastError:       fmt.Errorf("previous error"),
+		LastPoll:        updatedAt,
+		valuesUpdatedAt: updatedAt,
+	}
+
+	w := newPLCWorker(plc, NewManager(time.Second), time.Second)
+	w.poll()
+
+	if !plc.LastPoll.After(updatedAt) {
+		t.Fatalf("partial success did not advance LastPoll: %v", plc.LastPoll)
+	}
+	if plc.valuesUpdatedAt != plc.LastPoll {
+		t.Fatalf("partial success timestamps differ: LastPoll=%v valuesUpdatedAt=%v", plc.LastPoll, plc.valuesUpdatedAt)
+	}
+	if plc.LastError != nil {
+		t.Fatalf("expected plc.LastError to clear after partial success, got %v", plc.LastError)
+	}
+	if _, _, workerErr := w.GetStats(); workerErr != nil {
+		t.Fatalf("expected worker lastError to clear after partial success, got %v", workerErr)
+	}
+}

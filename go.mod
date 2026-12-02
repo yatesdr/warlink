@@ -2,7 +2,7 @@ module warlink
 
 go 1.26.0
 
-require github.com/yatesdr/plcio v0.3.4
+require github.com/yatesdr/plcio v0.3.5
 
 require (
 	github.com/eclipse/paho.mqtt.golang v1.5.1

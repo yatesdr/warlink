@@ -92,6 +92,184 @@ func TestFailedKeepaliveDropsConnection(t *testing.T) {
 	}
 }
 
+// When every tag fails with non-connection errors (e.g. CIP status 0x08 / Path
+// Unknown), LastPoll must stop advancing so the staleness watchdog drops the
+// broken driver and establishes a fresh connection.
+func TestWatchdogReconnectsWhenAllTagReadsFailWithCIPErrors(t *testing.T) {
+	m := NewManager(time.Second)
+	plc := newTestPLC(true)
+	plc.Config.Tags = []driver.TagSelection{
+		{Name: "Counter", Enabled: true},
+		{Name: "StatusStruct", Enabled: true},
+	}
+	broken := &lifecycleDriver{
+		stubDriver: stubDriver{
+			connected: true,
+			readValues: []*driver.TagValue{
+				{Name: "Counter", Error: errors.New("ReadMultiple: MSP failed with status 0x08")},
+				{Name: "StatusStruct", Error: errors.New("CIP error: Path Unknown (0x05)")},
+			},
+		},
+	}
+	fresh := &lifecycleDriver{stubDriver: stubDriver{connected: true}}
+	withDrivers(t, fresh)
+
+	plc.Driver = broken
+	plc.Status = StatusConnected
+	plc.LastPoll = time.Now().Add(-time.Minute)
+	m.plcs["p"] = plc
+
+	newPLCWorker(plc, m, time.Second).poll()
+	m.checkReconnections()
+
+	waitFor(t, func() bool {
+		plc.mu.RLock()
+		defer plc.mu.RUnlock()
+		return plc.Driver == fresh && plc.Status == StatusConnected
+	})
+	if broken.closed.Load() != 1 {
+		t.Fatalf("broken driver was not closed (closed=%d)", broken.closed.Load())
+	}
+}
+
+func TestNonConnectionKeepaliveErrorDoesNotRefreshLastPoll(t *testing.T) {
+	m := NewManager(time.Second)
+	plc := newTestPLC(true)
+	broken := &lifecycleDriver{
+		stubDriver:   stubDriver{connected: true},
+		keepaliveErr: errors.New("Keepalive: CIP error: Device State Conflict (0x10)"),
+	}
+	fresh := &lifecycleDriver{stubDriver: stubDriver{connected: true}}
+	withDrivers(t, fresh)
+
+	plc.Driver = broken
+	plc.Status = StatusConnected
+	plc.LastPoll = time.Now().Add(-time.Minute)
+	m.plcs["p"] = plc
+
+	newPLCWorker(plc, m, time.Second).poll()
+	m.checkReconnections()
+
+	waitFor(t, func() bool {
+		plc.mu.RLock()
+		defer plc.mu.RUnlock()
+		return plc.Driver == fresh && plc.Status == StatusConnected
+	})
+	if broken.closed.Load() != 1 {
+		t.Fatalf("broken driver was not closed (closed=%d)", broken.closed.Load())
+	}
+}
+
+func TestWatchdogUpgradesUnconnectedLogixAndBacksOff(t *testing.T) {
+	orig := upgradeLogixConnection
+	defer func() { upgradeLogixConnection = orig }()
+
+	m := NewManager(time.Second)
+	plc := newTestPLC(true)
+	drv := &lifecycleDriver{stubDriver: stubDriver{connected: true}}
+	plc.Driver = drv
+	plc.Status = StatusConnected
+	plc.LastPoll = time.Now()
+	m.plcs["p"] = plc
+
+	var attempts int
+	var upgradeErr error = errors.New("Forward Open failed - status=0x01")
+	upgradeLogixConnection = func(d driver.Driver) (bool, error) {
+		attempts++
+		return true, upgradeErr
+	}
+
+	// First failure backs off and leaves the healthy unconnected session intact.
+	m.checkReconnections()
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+	if plc.Driver != drv || plc.Status != StatusConnected || drv.closed.Load() != 0 {
+		t.Fatalf("rejected Forward Open should not drop working unconnected session")
+	}
+	if plc.forwardOpenRetries != 1 || !plc.nextForwardOpenRetry.After(time.Now()) {
+		t.Fatalf("expected backoff after failed upgrade, retries=%d next=%v", plc.forwardOpenRetries, plc.nextForwardOpenRetry)
+	}
+
+	// Backoff suppresses an immediate retry.
+	m.checkReconnections()
+	if attempts != 1 {
+		t.Fatalf("retry happened before backoff elapsed: attempts=%d", attempts)
+	}
+
+	// Once backoff elapses and the PLC accepts Forward Open, retries reset.
+	plc.nextForwardOpenRetry = time.Now().Add(-time.Second)
+	upgradeErr = nil
+	m.checkReconnections()
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	if plc.forwardOpenRetries != 0 || !plc.nextForwardOpenRetry.IsZero() {
+		t.Fatalf("upgrade success did not reset backoff state: retries=%d next=%v", plc.forwardOpenRetries, plc.nextForwardOpenRetry)
+	}
+
+	if got := forwardOpenRetryBackoff(10); got != forwardOpenRetryMax {
+		t.Fatalf("forwardOpenRetryBackoff cap = %v, want %v", got, forwardOpenRetryMax)
+	}
+}
+
+func TestWatchdogUpgradeTransportDropTriggersReconnect(t *testing.T) {
+	orig := upgradeLogixConnection
+	defer func() { upgradeLogixConnection = orig }()
+
+	m := NewManager(time.Second)
+	plc := newTestPLC(true)
+	broken := &lifecycleDriver{stubDriver: stubDriver{connected: true}}
+	fresh := &lifecycleDriver{stubDriver: stubDriver{connected: true}}
+	withDrivers(t, fresh)
+
+	plc.Driver = broken
+	plc.Status = StatusConnected
+	plc.LastPoll = time.Now()
+	m.plcs["p"] = plc
+
+	upgradeLogixConnection = func(d driver.Driver) (bool, error) {
+		broken.connected = false
+		return true, errors.New("i/o timeout")
+	}
+
+	m.checkReconnections()
+
+	waitFor(t, func() bool {
+		plc.mu.RLock()
+		defer plc.mu.RUnlock()
+		return plc.Driver == fresh && plc.Status == StatusConnected
+	})
+	if broken.closed.Load() != 1 {
+		t.Fatalf("broken driver not closed (closed=%d)", broken.closed.Load())
+	}
+}
+
+func TestWatchdogDoesNotUpgradeMicro800(t *testing.T) {
+	orig := upgradeLogixConnection
+	defer func() { upgradeLogixConnection = orig }()
+
+	m := NewManager(time.Second)
+	plc := newTestPLC(true)
+	plc.Config.Family = config.FamilyMicro800
+	drv := &lifecycleDriver{stubDriver: stubDriver{connected: true}}
+	plc.Driver = drv
+	plc.Status = StatusConnected
+	plc.LastPoll = time.Now()
+	m.plcs["p"] = plc
+
+	called := false
+	upgradeLogixConnection = func(d driver.Driver) (bool, error) {
+		called = true
+		return true, nil
+	}
+
+	m.checkReconnections()
+	if called {
+		t.Fatal("Micro800 should not trigger Logix Forward Open upgrade")
+	}
+}
+
 func TestConnectReplacesAndClosesOldDriver(t *testing.T) {
 	m := NewManager(time.Second)
 	plc := newTestPLC(true)

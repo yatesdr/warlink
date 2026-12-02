@@ -71,11 +71,13 @@ type ManagedPLC struct {
 	mu              sync.RWMutex
 
 	// Connection lifecycle, guarded by mu.
-	connecting        bool      // a connectPLC call is in flight
-	connGen           uint64    // bumped by Disconnect/RemovePLC to cancel in-flight connects
-	removed           bool      // PLC has been removed from the manager
-	reconnectFailures int       // consecutive failed connect attempts
-	nextReconnect     time.Time // automatic reconnects wait until this time
+	connecting           bool      // a connectPLC call is in flight
+	connGen              uint64    // bumped by Disconnect/RemovePLC to cancel in-flight connects
+	removed              bool      // PLC has been removed from the manager
+	reconnectFailures    int       // consecutive failed connect attempts
+	nextReconnect        time.Time // automatic reconnects wait until this time
+	forwardOpenRetries   int       // consecutive failed attempts to upgrade unconnected Logix to Forward Open
+	nextForwardOpenRetry time.Time // earliest time to retry upgrading unconnected Logix
 }
 
 // GetStatus returns the current connection status thread-safely.
@@ -618,25 +620,32 @@ func (w *PLCWorker) poll() {
 	}
 
 	if len(tagsToRead) == 0 {
-		// No tags to poll, but send keepalive to maintain connection. A
-		// keepalive that isn't a connection failure counts as a successful poll
-		// for the watchdog's staleness check.
-		if err := drv.Keepalive(); err != nil && (!drv.IsConnected() || drv.IsConnectionError(err)) {
+		// No tags to poll, but send keepalive to maintain connection. Only a
+		// successful keepalive counts as activity for the watchdog's staleness check.
+		err := drv.Keepalive()
+		if err != nil && (!drv.IsConnected() || drv.IsConnectionError(err)) {
 			plc.mu.Lock()
 			plc.LastError = err
 			plc.mu.Unlock()
 			logging.DebugLog("plcman", "POLL %s: keepalive failed: %v", plcName, err)
 			w.manager.log("[yellow]PLC %s connection lost, scheduling reconnect[-]", plcName)
 			w.manager.dropDriver(plc, drv, true)
+		} else if err != nil {
+			plc.mu.Lock()
+			plc.LastError = err
+			plc.mu.Unlock()
+			logging.DebugLog("plcman", "POLL %s: keepalive error (driver still connected): %v", plcName, err)
+			w.manager.markStatusDirty()
 		} else {
 			plc.mu.Lock()
 			plc.LastPoll = time.Now()
+			plc.LastError = nil
 			plc.mu.Unlock()
 		}
 		w.statsMu.Lock()
 		w.tagsPolled = 0
 		w.changesFound = 0
-		w.lastError = nil
+		w.lastError = err
 		w.statsMu.Unlock()
 		return
 	}
@@ -700,10 +709,16 @@ func (w *PLCWorker) poll() {
 
 	// Detect changes and update values
 	var changes []ValueChange
+	var anySuccess bool
+	var firstTagErr error
 	plc.mu.Lock()
 	// writableMap was already built above while holding the lock
 	for _, v := range values {
+		if v == nil {
+			continue
+		}
 		if v.Error == nil {
+			anySuccess = true
 			newVal := v.GoValue()
 			// Use StableValue for change detection (excludes ignored members)
 			newStableVal := v.StableValue
@@ -731,6 +746,8 @@ func (w *PLCWorker) poll() {
 				}
 				changes = append(changes, vc)
 			}
+		} else if firstTagErr == nil {
+			firstTagErr = v.Error
 		}
 		plc.Values[v.Name] = v
 
@@ -788,16 +805,30 @@ func (w *PLCWorker) poll() {
 			}
 		}
 	}
-	pollTime := time.Now()
-	plc.LastPoll = pollTime
-	plc.valuesUpdatedAt = pollTime
+	var pollErr error
+	if anySuccess {
+		pollTime := time.Now()
+		plc.LastPoll = pollTime
+		plc.valuesUpdatedAt = pollTime
+		plc.LastError = nil
+	} else {
+		if firstTagErr == nil {
+			firstTagErr = fmt.Errorf("poll returned no tag values")
+		}
+		pollErr = fmt.Errorf("all polled tags failed: %w", firstTagErr)
+		plc.LastError = pollErr
+	}
 	plc.mu.Unlock()
 
 	w.statsMu.Lock()
 	w.tagsPolled = len(tagsToRead)
 	w.changesFound = len(changes)
-	w.lastError = nil
+	w.lastError = pollErr
 	w.statsMu.Unlock()
+
+	if !anySuccess {
+		logging.DebugLog("plcman", "POLL %s: %v (LastPoll not updated)", plcName, pollErr)
+	}
 
 	// Send changes to the manager's aggregator
 	if len(changes) > 0 {
@@ -808,7 +839,7 @@ func (w *PLCWorker) poll() {
 	// One-time type resolution for manual tags with unknown types.
 	// Reads non-enabled tags and resolves structure TypeCodes via symbol lookup.
 	// Re-runs after each ManualTags rebuild (reconnect, config change).
-	if !cfg.SupportsDiscovery() {
+	if anySuccess && !cfg.SupportsDiscovery() {
 		plc.mu.RLock()
 		needsResolve := plc.ManualTagGen != w.lastResolvedGen
 		plc.mu.RUnlock()
@@ -1470,6 +1501,8 @@ func (m *Manager) connectPLC(plc *ManagedPLC) error {
 	plc.Status = StatusConnected
 	plc.reconnectFailures = 0
 	plc.nextReconnect = time.Time{}
+	plc.forwardOpenRetries = 0
+	plc.nextForwardOpenRetry = time.Time{}
 	// Seed LastPoll so the watchdog's staleness check grants a grace period
 	// before the first successful poll; staleness then means "no good read
 	// since we connected".
@@ -1855,17 +1888,110 @@ func (m *Manager) checkReconnections() {
 		// Force a reconnect in that case.
 		if status == StatusConnected {
 			threshold := m.staleThreshold(cfg)
-			if lastPoll.IsZero() || time.Since(lastPoll) <= threshold {
+			if !lastPoll.IsZero() && time.Since(lastPoll) > threshold {
+				logging.DebugLog("plcman", "WATCHDOG %s: connection stale (no successful poll for %v > %v), forcing reconnect",
+					name, time.Since(lastPoll).Round(time.Second), threshold)
+				m.log("[yellow]PLC %s connection stale, forcing reconnect[-]", name)
+				m.dropDriver(plc, drv, false)
+				m.requestReconnect(plc)
 				continue
 			}
-			logging.DebugLog("plcman", "WATCHDOG %s: connection stale (no successful poll for %v > %v), forcing reconnect",
-				name, time.Since(lastPoll).Round(time.Second), threshold)
-			m.log("[yellow]PLC %s connection stale, forcing reconnect[-]", name)
-			m.dropDriver(plc, drv, false)
+			// Self-heal Logix PLCs that fell back to unconnected messaging
+			// (e.g. reconnected while the CPU was still booting after a reboot)
+			// by periodically retrying Forward Open in place.
+			if cfg.GetFamily() == config.FamilyLogix {
+				m.tryUpgradeLogixConnection(plc, drv)
+			}
+			continue
 		}
 
 		m.requestReconnect(plc)
 	}
+}
+
+const (
+	forwardOpenRetryBase = 1 * time.Minute
+	forwardOpenRetryMax  = 15 * time.Minute
+)
+
+func forwardOpenRetryBackoff(failures int) time.Duration {
+	d := forwardOpenRetryBase
+	for i := 1; i < failures && d < forwardOpenRetryMax; i++ {
+		d *= 2
+	}
+	if d > forwardOpenRetryMax {
+		d = forwardOpenRetryMax
+	}
+	return d
+}
+
+// upgradeLogixConnection retries Forward Open on a Logix driver running in
+// unconnected messaging mode; replaced in tests.
+var upgradeLogixConnection = func(drv driver.Driver) (attempted bool, err error) {
+	adapter, ok := drv.(*driver.LogixAdapter)
+	if !ok {
+		return false, nil
+	}
+	client := adapter.Client()
+	if client == nil || !client.IsConnected() {
+		return false, nil
+	}
+	if cipConnected, _ := client.ConnectionInfo(); cipConnected {
+		return false, nil
+	}
+	return true, client.PLC().OpenConnection()
+}
+
+// tryUpgradeLogixConnection attempts to upgrade an unconnected Logix session
+// back to connected (Forward Open) messaging in place. Failed attempts back off
+// exponentially so controllers that permanently refuse Forward Open are not
+// hammered; if the attempt drops the transport, a normal reconnect is scheduled.
+func (m *Manager) tryUpgradeLogixConnection(plc *ManagedPLC, drv driver.Driver) {
+	if drv == nil {
+		return
+	}
+	plc.mu.RLock()
+	skip := plc.Driver != drv || plc.Status != StatusConnected || time.Now().Before(plc.nextForwardOpenRetry)
+	name := plc.Config.Name
+	plc.mu.RUnlock()
+	if skip {
+		return
+	}
+
+	attempted, err := upgradeLogixConnection(drv)
+	if !attempted {
+		return
+	}
+	if err == nil {
+		plc.mu.Lock()
+		if plc.Driver == drv {
+			plc.forwardOpenRetries = 0
+			plc.nextForwardOpenRetry = time.Time{}
+		}
+		plc.mu.Unlock()
+		logging.DebugLog("plcman", "WATCHDOG %s: upgraded to %s", name, drv.ConnectionMode())
+		m.log("[green]PLC %s upgraded to %s[-]", name, drv.ConnectionMode())
+		m.markStatusDirty()
+		return
+	}
+
+	if !drv.IsConnected() {
+		logging.DebugLog("plcman", "WATCHDOG %s: Forward Open upgrade dropped transport (%v), reconnecting", name, err)
+		m.log("[yellow]PLC %s Forward Open upgrade lost transport, reconnecting[-]", name)
+		m.dropDriver(plc, drv, false)
+		m.requestReconnect(plc)
+		return
+	}
+
+	plc.mu.Lock()
+	var wait time.Duration
+	if plc.Driver == drv {
+		plc.forwardOpenRetries++
+		wait = forwardOpenRetryBackoff(plc.forwardOpenRetries)
+		plc.nextForwardOpenRetry = time.Now().Add(wait)
+	}
+	plc.mu.Unlock()
+	logging.DebugLog("plcman", "WATCHDOG %s: Forward Open upgrade failed (retry in %v): %v", name, wait, err)
 }
 
 // dropDriver detaches drv from plc (if it is still the current driver), marks
@@ -1881,6 +2007,8 @@ func (m *Manager) dropDriver(plc *ManagedPLC, drv driver.Driver, connectionLost 
 	}
 	plc.Driver = nil
 	plc.Status = StatusDisconnected
+	plc.forwardOpenRetries = 0
+	plc.nextForwardOpenRetry = time.Time{}
 	if connectionLost {
 		plc.reconnectFailures = 0
 		plc.nextReconnect = time.Now().Add(reconnectDelay)
